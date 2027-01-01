@@ -1,41 +1,52 @@
-import { Request, Response } from "express";
+export type AgentInteropStatus = "trusted" | "none" | "invalid";
+import type { Request } from "express";
+import { config } from "../../config";
 import { z } from "zod";
 import { protocolIncluded, checkUrl } from "../../lib/validateUrl";
+import { hasReachableHost } from "../../lib/url-utils";
+import { isPrivateTargetUrl } from "../../lib/privateTarget";
 import { countries } from "../../lib/validate-country";
-import {
-  ExtractorOptions,
-  PageOptions,
-  ScrapeActionContent,
-  Document as V0Document,
-  WebSearchResult,
-} from "../../lib/entities";
-import {
-  agentOptionsExtract,
-  AuthCreditUsageChunk,
-  ScrapeOptions as V1ScrapeOptions,
-} from "../v1/types";
-import type { InternalOptions } from "../../scraper/scrapeURL";
-import { ErrorCodes } from "../../lib/error";
-import Ajv from "ajv";
+import { addPathRegexIssues, pathPatternsSchema } from "../../lib/crawl-regex";
+import { addStrictSchemaIssue } from "../../lib/openai-strict-schema";
+export { addStrictSchemaIssue };
+import type { ScrapeActionContent, SearchV2Response } from "../../lib/entities";
+import { jsonRecordSchema, jsonValueSchema } from "../../lib/json-types";
+import type {
+  JsonObject,
+  JsonValue,
+  StrictJsonValue,
+} from "../../lib/json-types";
+import type { TeamPlanClass } from "../../service/search-providers";
+import type { JobCrawlerOptions, RateLimiterMode } from "../../types";
+import type { ErrorCode } from "../../lib/error";
 import { integrationSchema } from "../../utils/integration";
 import { webhookSchema } from "../../services/webhook/schema";
+import { parseFormatWithOptions } from "../../scraper/scrapeURL/lib/parseRules";
+import type {
+  ParseFormatWithOptions,
+  ParsedResult,
+} from "../../scraper/scrapeURL/lib/parseRules";
+import type { LinkWithText } from "../../scraper/scrapeURL/lib/extractLinks";
+import { installedService } from "../../service/service";
+import { registerDefaultRequestSchemaBuilder } from "../../service/request";
+import type {
+  RequestKind,
+  RequestSchemas,
+  ResolvedRequestContributions,
+  ScrapeOptionsRule,
+} from "../../service/request";
 
-export type Format =
-  | "markdown"
-  | "html"
-  | "rawHtml"
-  | "links"
-  | "images"
-  | "screenshot"
-  | "screenshot@fullPage"
-  | "extract"
-  | "json"
-  | "summary"
-  | "changeTracking";
-
-export const url = z.preprocess(
-  x => {
-    if (!protocolIncluded(x as string)) {
+// Base URL schema with common validation logic
+export const URL = z
+  .string()
+  // .overwrite must stay after .string(). It interpolates x into a template, so
+  // a non-string url would become the string "http://undefined" — a valid URL
+  // whose only failure is the TLD check below, which would blame a field the
+  // caller never sent. Letting .string() reject it first gives the real error.
+  // .overwrite rather than .transform, so this stays a ZodString and .url() /
+  // .regex() can still chain onto it.
+  .overwrite(x => {
+    if (!protocolIncluded(x)) {
       x = `http://${x}`;
     }
 
@@ -50,37 +61,263 @@ export const url = z.preprocess(
     // }
 
     return x;
-  },
-  z
-    .string()
-    .url()
-    .regex(/^https?:\/\//i, "URL uses unsupported protocol")
-    .refine(
-      x =>
-        /(\.[a-zA-Z0-9-\u0400-\u04FF\u0500-\u052F\u2DE0-\u2DFF\uA640-\uA69F]{2,}|\.xn--[a-zA-Z0-9-]{1,})(:\d+)?([\/?#]|$)/i.test(
-          x,
-        ),
-      "URL must have a valid top-level domain or be a valid path",
-    )
-    .refine(x => {
-      try {
-        checkUrl(x as string);
-        return true;
-      } catch (_) {
-        return false;
-      }
-    }, "Invalid URL"),
-  // .refine((x) => !isUrlBlocked(x as string), BLOCKLISTED_URL_MESSAGE),
-);
+  })
+  .url()
+  .regex(/^https?:\/\//i, "URL uses unsupported protocol")
+  .refine(x => {
+    if (config.ALLOW_LOCAL_WEBHOOKS === true) {
+      return true;
+    }
+    return !isPrivateTargetUrl(x);
+  }, "URL targets a private, loopback, or reserved address")
+  .refine(x => {
+    if (config.ALLOW_LOCAL_WEBHOOKS === true && isPrivateTargetUrl(x)) {
+      return true;
+    }
+    // Same TLD-shaped check as before, plus IP literals — which the old
+    // inline regex accepted only when the last octet had 2+ digits, so
+    // 8.8.8.8 was rejected while 169.254.169.254 passed.
+    return hasReachableHost(x);
+  }, "URL must have a valid top-level domain or be an IP address")
+  .refine(x => {
+    try {
+      checkUrl(x);
+      return true;
+    } catch {
+      return false;
+    }
+  }, "Invalid URL");
+// .refine((x) => !isUrlBlocked(x as string), UNSUPPORTED_SITE_MESSAGE)
 
-const strictMessage =
-  "Unrecognized key in body -- please review the v2 API documentation for request body changes";
+// In zod v4, .strict() returns a strict ZodObject without arguments; the custom
+// error message for unrecognized keys is produced by src/lib/validation-error-handler.ts.
+function strictWithMessage<S extends z.ZodRawShape>(
+  schema: z.ZodObject<S>,
+): z.ZodObject<S, z.core.$strict> {
+  return schema.strict();
+}
+
+const rootJsonSchema = z.union([jsonValueSchema, jsonRecordSchema]);
+type ParsedJsonValue = z.infer<typeof jsonRecordSchema>[string];
+
+function softOptional<T extends z.ZodType>(schema: T) {
+  return schema.optional().catch(undefined);
+}
+
+function parseRootJsonInput(schema: unknown): ParsedJsonValue | undefined {
+  const direct = rootJsonSchema.safeParse(schema);
+  if (direct.success) {
+    return direct.data;
+  }
+  try {
+    const serialized = JSON.stringify(schema);
+    if (serialized === undefined) {
+      return undefined;
+    }
+    const roundTripped: unknown = JSON.parse(serialized);
+    const parsed = rootJsonSchema.safeParse(roundTripped);
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function normalizeSchemaForOpenAI(
+  schema: unknown,
+): JsonValue | undefined {
+  if (schema === undefined) {
+    return undefined;
+  }
+  const rootData = parseRootJsonInput(schema);
+  if (rootData === undefined) {
+    return undefined;
+  }
+
+  const seen = new WeakSet<object>();
+
+  function normalizeNode(
+    obj: ParsedJsonValue | undefined,
+  ): JsonValue | undefined {
+    if (obj === undefined || obj === null || typeof obj !== "object") {
+      return obj;
+    }
+    if (Array.isArray(obj)) {
+      if (seen.has(obj)) {
+        return obj;
+      }
+      seen.add(obj);
+      return obj.map(item => normalizeNode(item));
+    }
+
+    if (seen.has(obj)) {
+      return obj;
+    }
+    seen.add(obj);
+
+    const normalized: JsonObject = { ...obj };
+
+    // Handle $ref recursion - preserve as-is for OpenAI compatibility
+    if (Object.hasOwn(obj, "$ref")) {
+      return normalized;
+    }
+
+    if (Object.hasOwn(obj, "$defs")) {
+      const { $defs, ...rest } = obj;
+      const processedRest: JsonObject = {};
+
+      for (const [key, value] of Object.entries(rest)) {
+        if (
+          typeof value === "object" &&
+          value !== null &&
+          !Object.hasOwn(value, "$ref")
+        ) {
+          processedRest[key] = normalizeNode(value);
+        } else {
+          processedRest[key] = value;
+        }
+      }
+
+      const defsEntries =
+        typeof $defs === "object" && $defs !== null && !Array.isArray($defs)
+          ? Object.entries($defs)
+          : [];
+      const normalizedDefs: JsonObject = Object.fromEntries(
+        defsEntries.map(([key, value]) => [key, normalizeNode(value)]),
+      );
+
+      return { ...processedRest, $defs: normalizedDefs };
+    }
+
+    if (
+      normalized.type === "object" &&
+      Object.hasOwn(normalized, "properties") &&
+      Object.hasOwn(normalized, "additionalProperties")
+    ) {
+      delete normalized.additionalProperties;
+    }
+
+    if (
+      normalized.type === "object" &&
+      Object.hasOwn(normalized, "required") &&
+      Object.hasOwn(normalized, "properties")
+    ) {
+      const rawProperties = normalized.properties;
+      if (
+        Array.isArray(normalized.required) &&
+        typeof rawProperties === "object" &&
+        rawProperties !== null &&
+        !Array.isArray(rawProperties)
+      ) {
+        const validRequired = normalized.required.filter(
+          (field): field is string =>
+            typeof field === "string" && Object.hasOwn(rawProperties, field),
+        );
+        if (validRequired.length > 0) {
+          normalized.required = validRequired;
+        } else {
+          delete normalized.required;
+        }
+      } else {
+        delete normalized.required;
+      }
+    }
+
+    for (const [key, value] of Object.entries(obj)) {
+      if (
+        Object.hasOwn(normalized, key) &&
+        !(key === "required" && Array.isArray(value)) &&
+        typeof value === "object" &&
+        value !== null &&
+        !Object.hasOwn(value, "$ref")
+      ) {
+        normalized[key] = normalizeNode(value);
+      }
+    }
+
+    return normalized;
+  }
+
+  return normalizeNode(rootData);
+}
+
+export function validateSchemaForOpenAI(schema: unknown): boolean {
+  const parsedRoot = rootJsonSchema.safeParse(schema);
+  if (!parsedRoot.success) {
+    return true;
+  }
+
+  const visited = new WeakSet<object>();
+
+  function hasInvalidStructure(obj: ParsedJsonValue | undefined): boolean {
+    if (typeof obj !== "object" || obj === null) {
+      return false;
+    }
+
+    if (visited.has(obj)) {
+      return false;
+    }
+    visited.add(obj);
+
+    if (Array.isArray(obj)) {
+      for (const value of obj) {
+        if (
+          typeof value === "object" &&
+          value !== null &&
+          !Object.hasOwn(value, "$ref")
+        ) {
+          if (hasInvalidStructure(value)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    if (Object.hasOwn(obj, "$ref")) {
+      return false;
+    }
+
+    if (
+      obj.type === "object" &&
+      !Object.hasOwn(obj, "properties") &&
+      !Object.hasOwn(obj, "patternProperties") &&
+      obj.additionalProperties === true
+    ) {
+      return true;
+    }
+
+    for (const value of Object.values(obj)) {
+      if (
+        typeof value === "object" &&
+        value !== null &&
+        !Object.hasOwn(value, "$ref")
+      ) {
+        if (hasInvalidStructure(value)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  return !hasInvalidStructure(parsedRoot.data);
+}
+
+export const OPENAI_SCHEMA_ERROR_MESSAGE =
+  "Schema contains invalid structure for OpenAI: object type with no 'properties' defined but 'additionalProperties: true' (schema-less dictionary not supported by OpenAI). Please define specific properties for your object. Note: Recursive schemas using '$ref' are supported.";
 
 const ACTIONS_MAX_WAIT_TIME = 60;
 const MAX_ACTIONS = 50;
+
+interface WaitActionLike {
+  type?: string;
+  milliseconds?: number;
+  selector?: string;
+}
+
 function calculateTotalWaitTime(
-  actions: any[] = [],
-  waitFor: number = 0,
+  actions: ReadonlyArray<WaitActionLike> = [],
+  waitFor: number | string = 0,
 ): number {
   const actionWaitTime = actions.reduce((acc, action) => {
     if (action.type === "wait") {
@@ -95,14 +332,90 @@ function calculateTotalWaitTime(
     return acc;
   }, 0);
 
-  return waitFor + actionWaitTime;
+  const waitForMs = typeof waitFor === "string" ? 10_000 : waitFor;
+  return waitForMs + actionWaitTime;
 }
 
-export const actionSchema = z.union([
+const MAX_SCREENSHOT_CLIP_DIMENSION_PX = 65_000;
+const MAX_SCREENSHOT_WEBP_DIMENSION_PX = 16_383;
+const MAX_SCREENSHOT_CLIP_PIXELS = 40_000_000;
+const MAX_SCREENSHOT_SELECTOR_LENGTH = 2048;
+
+const screenshotClipSchema = z
+  .strictObject({
+    x: z.number().finite().min(0).max(MAX_SCREENSHOT_CLIP_DIMENSION_PX),
+    y: z.number().finite().min(0).max(MAX_SCREENSHOT_CLIP_DIMENSION_PX),
+    width: z.number().finite().min(1).max(MAX_SCREENSHOT_CLIP_DIMENSION_PX),
+    height: z.number().finite().min(1).max(MAX_SCREENSHOT_CLIP_DIMENSION_PX),
+  })
+  .refine(clip => clip.width * clip.height <= MAX_SCREENSHOT_CLIP_PIXELS, {
+    message: `Screenshot clip area cannot exceed ${MAX_SCREENSHOT_CLIP_PIXELS} pixels (40 megapixels)`,
+  });
+
+const screenshotFormatWithOptions = z
+  .object({
+    type: z.literal("screenshot"),
+    fullPage: z.boolean().prefault(false),
+    quality: z.number().min(1).max(100).optional(),
+    viewport: z
+      .object({
+        width: z.int().positive().finite().max(7680), // 8K resolution width
+        height: z.int().positive().finite().max(4320), // 8K resolution height
+      })
+      .optional(),
+    selector: z
+      .string()
+      .trim()
+      .min(1, "Screenshot selector must be a non-empty string")
+      .max(MAX_SCREENSHOT_SELECTOR_LENGTH)
+      .optional(),
+    clip: screenshotClipSchema.optional(),
+    format: z.enum(["png", "jpeg", "webp"]).optional(),
+    settleAnimations: z.boolean().optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (data.selector !== undefined && data.fullPage === true) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["selector"],
+        message: "Cannot combine 'selector' with 'fullPage: true'",
+      });
+    }
+    if (data.clip !== undefined && data.fullPage === true) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["clip"],
+        message: "Cannot combine 'clip' with 'fullPage: true'",
+      });
+    }
+    if (data.selector !== undefined && data.clip !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["clip"],
+        message: "Cannot combine 'selector' with 'clip'",
+      });
+    }
+    if (
+      data.format === "webp" &&
+      data.clip !== undefined &&
+      (data.clip.width > MAX_SCREENSHOT_WEBP_DIMENSION_PX ||
+        data.clip.height > MAX_SCREENSHOT_WEBP_DIMENSION_PX)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["clip"],
+        message: `WebP screenshots support a maximum clip width and height of ${MAX_SCREENSHOT_WEBP_DIMENSION_PX} pixels`,
+      });
+    }
+  });
+
+type ScreenshotFormatWithOptions = z.output<typeof screenshotFormatWithOptions>;
+
+const actionSchema = z.union([
   z
     .object({
       type: z.literal("wait"),
-      milliseconds: z.number().int().positive().finite().optional(),
+      milliseconds: z.int().positive().finite().optional(),
       selector: z.string().optional(),
     })
     .refine(
@@ -110,26 +423,16 @@ export const actionSchema = z.union([
         (data.milliseconds !== undefined || data.selector !== undefined) &&
         !(data.milliseconds !== undefined && data.selector !== undefined),
       {
-        message:
+        error:
           "Either 'milliseconds' or 'selector' must be provided, but not both.",
       },
     ),
   z.object({
     type: z.literal("click"),
     selector: z.string(),
-    all: z.boolean().default(false),
+    all: z.boolean().prefault(false),
   }),
-  z.object({
-    type: z.literal("screenshot"),
-    fullPage: z.boolean().default(false),
-    quality: z.number().min(1).max(100).optional(),
-    viewport: z
-      .object({
-        width: z.number().int().positive().finite().max(7680), // 8K resolution width
-        height: z.number().int().positive().finite().max(4320), // 8K resolution height
-      })
-      .optional(),
-  }),
+  screenshotFormatWithOptions,
   z.object({
     type: z.literal("write"),
     text: z.string(),
@@ -140,8 +443,12 @@ export const actionSchema = z.union([
   }),
   z.object({
     type: z.literal("scroll"),
-    direction: z.enum(["up", "down"]).optional().default("down"),
+    direction: z.enum(["up", "down", "left", "right"]).prefault("down"),
     selector: z.string().optional(),
+    amount: z
+      .union([z.int().min(1).max(100_000), z.enum(["viewport", "max"])])
+      .optional(),
+    maxScrolls: z.int().min(1).max(50).optional(),
   }),
   z.object({
     type: z.literal("scrape"),
@@ -152,8 +459,8 @@ export const actionSchema = z.union([
   }),
   z.object({
     type: z.literal("pdf"),
-    landscape: z.boolean().default(false),
-    scale: z.number().default(1),
+    landscape: z.boolean().prefault(false),
+    scale: z.number().prefault(1),
     format: z
       .enum([
         "A0",
@@ -168,13 +475,19 @@ export const actionSchema = z.union([
         "Tabloid",
         "Ledger",
       ])
-      .default("Letter"),
+      .prefault("Letter"),
   }),
 ]);
 
 export type Action = z.infer<typeof actionSchema>;
 
-export const actionsSchema = z
+export type InternalAction = Action & {
+  metadata?: JsonObject;
+  /** fire-engine, executeJavascript only. */
+  realViewport?: boolean;
+};
+
+const actionsSchema = z
   .array(actionSchema)
   .refine(actions => actions.length <= MAX_ACTIONS, {
     message: `Number of actions cannot exceed ${MAX_ACTIONS}`,
@@ -186,128 +499,277 @@ export const actionsSchema = z
     },
   );
 
-export const jsonFormatWithOptions = z
-  .object({
-    type: z.literal("json"),
-    schema: z.any().optional(),
-    prompt: z.string().max(10000).optional(),
-  })
-  .strict();
+const jsonFormatWithOptions = z.strictObject({
+  type: z.literal("json"),
+  schema: z
+    .unknown()
+    .optional()
+    .transform(val => normalizeSchemaForOpenAI(val))
+    .refine(val => validateSchemaForOpenAI(val), {
+      message: OPENAI_SCHEMA_ERROR_MESSAGE,
+    })
+    .superRefine(addStrictSchemaIssue),
+  prompt: z.string().max(10_000).optional(),
+  // Deprecated: lifted into the top-level checkPromptInjection at parse time.
+  checkPromptInjection: z.boolean().optional(),
+});
 
-export type JsonFormatWithOptions = z.output<typeof jsonFormatWithOptions>;
-
-export const changeTrackingFormatWithOptions = z
-  .object({
-    type: z.literal("changeTracking"),
-    prompt: z.string().optional(),
-    schema: z.any().optional(),
-    modes: z.enum(["json", "git-diff"]).array().optional().default([]),
-    tag: z.string().or(z.null()).default(null),
-  })
-  .strict();
-
-export type ChangeTrackingFormatWithOptions = z.output<
-  typeof changeTrackingFormatWithOptions
+export type JsonFormatWithOptions = Omit<
+  z.output<typeof jsonFormatWithOptions>,
+  "checkPromptInjection"
 >;
 
-export const screenshotFormatWithOptions = z.object({
-  type: z.literal("screenshot"),
-  fullPage: z.boolean().default(false),
-  quality: z.number().min(1).max(100).optional(),
-  viewport: z
-    .object({
-      width: z.number().int().positive().finite().max(7680), // 8K resolution width
-      height: z.number().int().positive().finite().max(4320), // 8K resolution height
+const linksFormatWithOptions = z.strictObject({
+  type: z.literal("links"),
+  includeText: z.boolean().optional(),
+});
+
+type LinksFormatWithOptions = z.output<typeof linksFormatWithOptions>;
+const attributesFormatWithOptions = z.strictObject({
+  type: z.literal("attributes"),
+  selectors: z
+    .array(
+      z.strictObject({
+        selector: z.string().describe("CSS selector to find elements"),
+        attribute: z
+          .string()
+          .describe(
+            "Attribute name to extract (e.g., 'data-vehicle-name' or 'id')",
+          ),
+      }),
+    )
+    .describe("Extract specific attributes from elements"),
+});
+
+type AttributesFormatWithOptions = z.output<typeof attributesFormatWithOptions>;
+
+const questionFormatWithOptions = z.strictObject({
+  type: z.literal("question"),
+  question: z.string().min(1).max(10_000),
+});
+
+type QuestionFormatWithOptions = z.output<typeof questionFormatWithOptions>;
+
+/** @deprecated Use `question` format instead. */
+const queryFormatWithOptions = z.strictObject({
+  type: z.literal("query"),
+  prompt: z.string().max(10_000),
+  mode: z.enum(["freeform", "directQuote"]).optional().default("freeform"),
+});
+
+type QueryFormatWithOptions = z.output<typeof queryFormatWithOptions>;
+
+const NETWORK_URL_PATTERN_MAX_LENGTH = 2048;
+const NETWORK_URLS_MAX_COUNT = 10;
+const NETWORK_URL_GLOB_SCHEME_REGEX = /^(?:https?|\*):\/\/\S+$/;
+
+function isValidNetworkUrlGlob(val: string): boolean {
+  if (!NETWORK_URL_GLOB_SCHEME_REGEX.test(val)) {
+    return false;
+  }
+  for (let i = 0; i < val.length; i++) {
+    const code = val.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const networkUrlPatternSchema = z
+  .string()
+  .min(1, "Network URL patterns must not be empty")
+  .max(
+    NETWORK_URL_PATTERN_MAX_LENGTH,
+    `Network URL patterns must be at most ${NETWORK_URL_PATTERN_MAX_LENGTH} characters`,
+  )
+  .refine(
+    isValidNetworkUrlGlob,
+    "Each network URL pattern must be a full URL glob starting with http://, https://, or *:// with no whitespace or control characters",
+  );
+
+const networkFormatWithOptions = z.strictObject({
+  type: z.literal("network"),
+  urls: z
+    .array(networkUrlPatternSchema)
+    .min(1, "network format requires at least 1 URL pattern")
+    .max(
+      NETWORK_URLS_MAX_COUNT,
+      `network format allows at most ${NETWORK_URLS_MAX_COUNT} URL patterns`,
+    ),
+});
+
+export type NetworkFormatWithOptions = z.output<
+  typeof networkFormatWithOptions
+>;
+
+export interface NetworkResponse {
+  url: string;
+  status: number;
+  contentType?: string;
+  body: string;
+  encoding: "utf8" | "base64";
+}
+
+const imageEnrichOptionSchema = z.enum([
+  "dimensions",
+  "classification",
+  "file",
+]);
+
+export type ImageEnrichOption = z.infer<typeof imageEnrichOptionSchema>;
+
+const imageDedupeOptionSchema = z.enum(["none", "visual"]);
+
+export type ImageDedupeOption = z.infer<typeof imageDedupeOptionSchema>;
+
+export type ImageClassification =
+  | "photography"
+  | "illustration"
+  | "logo"
+  | "wordmark"
+  | "icon"
+  | "pattern"
+  | "graphic"
+  | "other";
+
+export interface DetailedImage {
+  url: string;
+  alt: string | null;
+  width?: number;
+  height?: number;
+  classification?: ImageClassification;
+  fileUrl?: string;
+}
+
+const imagesFormatWithOptions = z
+  .strictObject({
+    type: z.literal("images"),
+    detailed: z.boolean().optional(),
+    enrich: z
+      .array(imageEnrichOptionSchema)
+      .transform(values => Array.from(new Set(values)))
+      .optional(),
+    dedupe: imageDedupeOptionSchema.optional(),
+  })
+  .refine(
+    data => !(data.detailed === false && data.enrich && data.enrich.length > 0),
+    {
+      message:
+        "enrich requires detailed image output and cannot be combined with detailed: false",
+      path: ["enrich"],
+    },
+  );
+
+export type ImagesFormatWithOptions = z.output<typeof imagesFormatWithOptions>;
+
+const markdownSourceSchema = z.enum(["html-conversion", "markdown-direct"]);
+
+export type MarkdownSource = z.infer<typeof markdownSourceSchema>;
+
+const markdownFormatWithOptions = z.strictObject({
+  type: z.literal("markdown"),
+  includeLinks: z.boolean().optional(),
+  includeImages: z.boolean().optional(),
+  sourcePreference: z
+    .array(markdownSourceSchema)
+    .min(1)
+    .refine(arr => new Set(arr).size === arr.length, {
+      message: "sourcePreference entries must be unique",
     })
     .optional(),
 });
 
-export type ScreenshotFormatWithOptions = z.output<
-  typeof screenshotFormatWithOptions
->;
-
-export const attributesFormatWithOptions = z
-  .object({
-    type: z.literal("attributes"),
-    selectors: z
-      .array(
-        z.object({
-          selector: z.string().describe("CSS selector to find elements"),
-          attribute: z
-            .string()
-            .describe(
-              "Attribute name to extract (e.g., 'data-vehicle-name' or 'id')",
-            ),
-        }),
-      )
-      .describe("Extract specific attributes from elements"),
-  })
-  .strict();
-
-export type AttributesFormatWithOptions = z.output<
-  typeof attributesFormatWithOptions
->;
+type MarkdownFormatWithOptions = z.output<typeof markdownFormatWithOptions>;
 
 export type FormatObject =
-  | { type: "markdown" }
+  | MarkdownFormatWithOptions
   | { type: "html" }
   | { type: "rawHtml" }
-  | { type: "links" }
-  | { type: "images" }
+  | { type: "rawBase64" }
+  | LinksFormatWithOptions
+  | ImagesFormatWithOptions
+  | { type: "emails" }
+  | { type: "phoneNumbers" }
   | { type: "summary" }
   | JsonFormatWithOptions
-  | ChangeTrackingFormatWithOptions
   | ScreenshotFormatWithOptions
-  | AttributesFormatWithOptions;
+  | AttributesFormatWithOptions
+  | ParseFormatWithOptions
+  | QuestionFormatWithOptions
+  | QueryFormatWithOptions
+  | NetworkFormatWithOptions;
 
-export const pdfParserWithOptions = z
-  .object({
-    type: z.literal("pdf"),
-    maxPages: z.number().int().positive().finite().max(10000).optional(),
-  })
-  .strict();
+const pdfModeSchema = z.enum(["fast", "auto"]);
 
-export const parsersSchema = z
+export type PDFMode = z.infer<typeof pdfModeSchema>;
+
+const pdfParserWithOptions = z.strictObject({
+  type: z.literal("pdf"),
+  mode: pdfModeSchema.optional(),
+  maxPages: z.int().positive().finite().max(10_000).optional(),
+});
+
+const parsersSchema = z
   .array(z.union([z.literal("pdf"), pdfParserWithOptions]))
-  .default(["pdf"]);
+  .prefault(["pdf"]);
 
-export type Parsers = z.infer<typeof parsersSchema>;
+const pdfParserObjectSchema = z.object({
+  type: z.literal("pdf"),
+  mode: softOptional(pdfModeSchema),
+  maxPages: softOptional(z.number()),
+});
 
-export function shouldParsePDF(parsers?: Parsers): boolean {
-  if (!parsers) return true;
-  return parsers.some(parser => {
-    if (parser === "pdf") return true;
-    if (typeof parser === "object" && parser !== null && "type" in parser) {
-      return (parser as any).type === "pdf";
-    }
-    return false;
-  });
+const pdfParserEntrySchema = z.union([z.literal("pdf"), pdfParserObjectSchema]);
+
+export function shouldParsePDF(parsers?: ReadonlyArray<unknown>): boolean {
+  if (!parsers) {
+    return true;
+  }
+  return parsers.some(parser => pdfParserEntrySchema.safeParse(parser).success);
 }
 
-export function getPDFMaxPages(parsers?: Parsers): number | undefined {
-  if (!parsers) return undefined;
-  const pdfParser = parsers.find(parser => {
-    if (typeof parser === "object" && parser !== null && "type" in parser) {
-      return (parser as any).type === "pdf";
+export function getPDFMaxPages(
+  parsers?: ReadonlyArray<unknown>,
+): number | undefined {
+  if (!parsers) {
+    return undefined;
+  }
+  for (const parser of parsers) {
+    const parsed = pdfParserObjectSchema.safeParse(parser);
+    if (parsed.success) {
+      return parsed.data.maxPages;
     }
-    return false;
-  });
-  if (pdfParser && typeof pdfParser === "object" && "maxPages" in pdfParser) {
-    return (pdfParser as any).maxPages;
   }
   return undefined;
 }
 
+export function getPDFMode(parsers?: ReadonlyArray<unknown>): PDFMode {
+  if (!parsers) {
+    return "auto";
+  }
+  for (const parser of parsers) {
+    if (parser === "pdf") {
+      return "auto";
+    }
+    const parsed = pdfParserObjectSchema.safeParse(parser);
+    if (parsed.success) {
+      return parsed.data.mode ?? "auto";
+    }
+  }
+  return "auto";
+}
+
 function transformIframeSelector(selector: string): string {
-  return selector.replace(/(?:^|[\s,])iframe(?=\s|$|[.#\[:,])/g, match => {
+  return selector.replaceAll(/(?:^|[\s,])iframe(?=\s|$|[.#[:,])/g, match => {
     const prefix = match.match(/^[\s,]/)?.[0] || "";
     return prefix + 'div[data-original-tag="iframe"]';
   });
 }
 
-const SPECIAL_COUNTRIES = ["us-generic", "us-whitelist"];
+const SPECIAL_COUNTRIES = new Set(["us-generic", "us-whitelist"]);
 
-export const locationSchema = z
+const locationSchema = z
   .object({
     country: z
       .string()
@@ -316,99 +778,175 @@ export const locationSchema = z
         val =>
           !val ||
           Object.keys(countries).includes(val.toUpperCase()) ||
-          SPECIAL_COUNTRIES.includes(val.toLowerCase()),
+          SPECIAL_COUNTRIES.has(val.toLowerCase()),
         "Invalid country code. Use a valid ISO 3166-1 alpha-2 country code.",
       )
       .transform(val => {
-        if (!val) return "us-generic";
+        if (!val) {
+          return "us-generic";
+        }
         return val.toLowerCase();
       }),
     languages: z.array(z.string()).optional(),
   })
   .optional();
 
-const baseScrapeOptions = z
-  .object({
-    formats: z
-      .preprocess(
-        val => {
-          if (!Array.isArray(val)) return val;
-          return val.map(format => {
-            if (typeof format === "string") {
-              return { type: format };
-            }
-            return format;
-          });
-        },
-        z
-          .union([
-            z.object({ type: z.literal("markdown") }),
-            z.object({ type: z.literal("html") }),
-            z.object({ type: z.literal("rawHtml") }),
-            z.object({ type: z.literal("links") }),
-            z.object({ type: z.literal("images") }),
-            z.object({ type: z.literal("summary") }),
-            jsonFormatWithOptions,
-            changeTrackingFormatWithOptions,
-            screenshotFormatWithOptions,
-            attributesFormatWithOptions,
-          ])
-          .array()
-          .optional()
-          .default([{ type: "markdown" }]),
-      )
-      .refine(x => {
-        return x.filter(f => f.type === "screenshot").length <= 1;
-      }, "You may only specify one screenshot format")
-      .refine(x => {
-        const hasChangeTracking = x.find(f => f.type === "changeTracking");
-        const hasMarkdown = x.find(f => f.type === "markdown");
-        return !hasChangeTracking || hasMarkdown;
-      }, "The changeTracking format requires the markdown format to be specified as well"),
-    headers: z.record(z.string(), z.string()).optional(),
-    includeTags: z
-      .string()
-      .array()
-      .transform(tags => tags.map(transformIframeSelector))
-      .optional(),
-    excludeTags: z
-      .string()
-      .array()
-      .transform(tags => tags.map(transformIframeSelector))
-      .optional(),
-    onlyMainContent: z.boolean().default(true),
-    timeout: z.number().int().positive().finite().safe().optional(),
-    waitFor: z
-      .number()
-      .int()
-      .nonnegative()
-      .finite()
-      .safe()
-      .max(60000)
-      .default(0),
-    mobile: z.boolean().default(false),
-    parsers: parsersSchema.optional(),
-    actions: actionsSchema.optional(),
+export const countryLocationSchema = z.strictObject({
+  country: z
+    .string()
+    .refine(
+      value => Object.keys(countries).includes(value.toUpperCase()),
+      "Invalid country code. Use a valid ISO 3166-1 alpha-2 country code.",
+    )
+    .transform(value => value.toLowerCase()),
+});
 
-    location: locationSchema,
+const viewportSchema = z.strictObject({
+  width: z.int().min(240).max(7680),
+  height: z.int().min(240).max(4320),
+});
 
-    skipTlsVerification: z.boolean().default(true),
-    removeBase64Images: z.boolean().default(true),
-    fastMode: z.boolean().default(false),
-    useMock: z.string().optional(),
-    blockAds: z.boolean().default(true),
-    proxy: z.enum(["basic", "stealth", "auto"]).default("auto"),
-    maxAge: z.number().int().gte(0).safe().optional(),
-    storeInCache: z.boolean().default(true),
-    // @deprecated
-    __searchPreviewToken: z.string().optional(),
-    __experimental_omce: z.boolean().default(false).optional(),
-    __experimental_omceDomain: z.string().optional(),
+const colorSchemeSchema = z.enum(["light", "dark"]);
+
+const waitForSelectorSchema = z
+  .string()
+  .transform(val => val.trim())
+  .refine(val => val.length >= 1, {
+    message: "waitFor selector must not be empty",
   })
-  .strict(strictMessage);
+  .refine(val => val.length <= 2048, {
+    message: "waitFor selector must be at most 2048 characters",
+  })
+  .refine(val => !/^\d/.test(val), {
+    message:
+      "waitFor selector must be a valid CSS selector, not a numeric string",
+  });
 
-const waitForRefine = obj => {
-  if (obj.waitFor && obj.timeout) {
+const waitForSchema = z
+  .union([z.int().nonnegative().max(60_000), waitForSelectorSchema])
+  .prefault(0);
+
+const includeFramesSchema = z.union([z.literal("auto"), z.boolean()]);
+
+const scrapeOptionFields = z.strictObject({
+  formats: z
+    .preprocess(
+      (val: unknown) => {
+        if (!Array.isArray(val)) {
+          return val;
+        }
+        return val.map((format: unknown) => {
+          if (typeof format === "string") {
+            return { type: format };
+          }
+          return format;
+        });
+      },
+      z
+        .union([
+          markdownFormatWithOptions,
+          z.strictObject({ type: z.literal("html") }),
+          z.strictObject({ type: z.literal("rawHtml") }),
+          z.strictObject({ type: z.literal("rawBase64") }),
+          linksFormatWithOptions,
+          imagesFormatWithOptions,
+          z.strictObject({ type: z.literal("emails") }),
+          z.strictObject({ type: z.literal("phoneNumbers") }),
+          z.strictObject({ type: z.literal("summary") }),
+          jsonFormatWithOptions,
+          screenshotFormatWithOptions,
+          attributesFormatWithOptions,
+          parseFormatWithOptions,
+          questionFormatWithOptions,
+          queryFormatWithOptions,
+          networkFormatWithOptions,
+        ])
+        .array()
+        .prefault([{ type: "markdown" }]),
+    )
+    .refine(x => {
+      return x.filter(f => f.type === "screenshot").length <= 1;
+    }, "You may only specify one screenshot format")
+    .refine(x => {
+      return x.filter(f => f.type === "images").length <= 1;
+    }, "You may only specify one images format")
+    .refine(x => {
+      return x.filter(f => f.type === "markdown").length <= 1;
+    }, "You may only specify one markdown format")
+    .refine(x => {
+      return x.filter(f => f.type === "parse").length <= 1;
+    }, "You may only specify one parse format")
+    .refine(
+      x => x.filter(f => f.type === "network").length <= 1,
+      "You may only specify one network format",
+    )
+    .refine(
+      x =>
+        !(
+          x.some(f => f.type === "network") &&
+          x.some(f => f.type === "rawBase64")
+        ),
+      "The network format cannot be combined with rawBase64",
+    ),
+  headers: z.record(z.string(), z.string()).optional(),
+  includeTags: z
+    .string()
+    .array()
+    .transform(tags => tags.map(transformIframeSelector))
+    .optional(),
+  excludeTags: z
+    .string()
+    .array()
+    .transform(tags => tags.map(transformIframeSelector))
+    .optional(),
+  onlyMainContent: z.boolean().prefault(true),
+  onlyCleanContent: z.boolean().prefault(false),
+  timeout: z.int().positive().min(1000).optional(),
+  timeoutBehavior: z.enum(["fail", "return-partial"]).optional(),
+  waitFor: waitForSchema,
+  mobile: z.boolean().prefault(false),
+  viewport: viewportSchema.optional(),
+  colorScheme: colorSchemeSchema.optional(),
+  dismissCookies: z.boolean().optional(),
+  dismissPopups: z.boolean().optional(),
+  includeFrames: includeFramesSchema.optional(),
+  parsers: parsersSchema.optional(),
+  actions: actionsSchema.optional(),
+
+  location: locationSchema,
+
+  skipTlsVerification: z.boolean().optional(),
+  removeBase64Images: z.boolean().prefault(true),
+  fastMode: z.boolean().prefault(false),
+  useMock: z.string().optional(),
+  blockAds: z.boolean().prefault(true),
+  proxy: z.enum(["basic", "auto"]).prefault("auto"),
+  checkPromptInjection: z.boolean().prefault(false),
+});
+
+export const baseScrapeOptions = scrapeOptionFields.refine(
+  options =>
+    !(
+      options.checkPromptInjection &&
+      options.formats.length > 0 &&
+      options.formats.every(f => f.type === "rawBase64")
+    ),
+  {
+    message:
+      "checkPromptInjection scans page markdown and cannot be used when rawBase64 is the only format.",
+    path: ["checkPromptInjection"],
+  },
+);
+
+type ScrapeOptionsBase = z.infer<typeof baseScrapeOptions>;
+
+export const waitForRefine = (obj?: ScrapeOptionsBase): boolean => {
+  if (
+    obj &&
+    typeof obj.waitFor === "number" &&
+    obj.waitFor > 0 &&
+    obj.timeout
+  ) {
     if (typeof obj.timeout !== "number" || obj.timeout <= 0) {
       return false;
     }
@@ -416,45 +954,83 @@ const waitForRefine = obj => {
   }
   return true;
 };
-const waitForRefineOpts = {
+export const waitForRefineOpts = {
   message: "waitFor must not exceed half of timeout",
   path: ["waitFor"],
 };
-const extractTransform = obj => {
-  // Handle timeout
+
+// Static-IP egress exists only on the basic tier; "auto" would retry blocked
+// pages through stealth exits outside the range the customer allowlisted.
+export const applyScrapeOptionsDefaults = <T extends ScrapeOptionsBase>(
+  obj: T,
+): T & { skipTlsVerification: boolean } => ({
+  ...obj,
+  proxy:
+    obj.location?.country === "us-whitelist" && obj.proxy === "auto"
+      ? "basic"
+      : obj.proxy,
+  skipTlsVerification: obj.skipTlsVerification ?? false,
+});
+
+/**
+ * Folds the deprecated json-format checkPromptInjection into the top-level
+ * flag and drops it from the format. Also accepts raw stored monitor options.
+ */
+export function liftCheckPromptInjection<
+  T extends { formats?: Array<unknown>; checkPromptInjection?: unknown },
+>(options: T): T {
+  let requestedOnFormat = false;
+  const formats = options.formats?.map(format => {
+    if (
+      typeof format !== "object" ||
+      format === null ||
+      !("checkPromptInjection" in format)
+    ) {
+      return format;
+    }
+    const { checkPromptInjection, ...rest } = format;
+    requestedOnFormat ||= checkPromptInjection === true;
+    return rest;
+  });
+  return {
+    ...options,
+    formats,
+    checkPromptInjection:
+      options.checkPromptInjection === true || requestedOnFormat,
+  };
+}
+
+const extractTransformRequired = <T extends ScrapeOptionsBase>(obj: T): T => {
+  let result = liftCheckPromptInjection(applyScrapeOptionsDefaults(obj));
   if (
-    obj.formats.find(x => typeof x === "object" && x.type === "json") &&
-    obj.timeout === 30000
+    obj.formats.some(x => typeof x === "object" && x.type === "json") &&
+    obj.timeout === 30_000
   ) {
-    obj = { ...obj, timeout: 60000 };
+    result = { ...result, timeout: 60_000 };
   }
 
-  if (
-    obj.formats?.includes("changeTracking") &&
-    (obj.waitFor === undefined || obj.waitFor < 5000)
-  ) {
-    obj = { ...obj, waitFor: 5000 };
+  if (result.proxy === "auto" && obj.timeout === 30_000) {
+    result = { ...result, timeout: 120_000 };
   }
 
-  if (obj.formats?.includes("changeTracking") && obj.timeout === 30000) {
-    obj = { ...obj, timeout: 60000 };
-  }
-
-  if (
-    (obj.proxy === "stealth" || obj.proxy === "auto") &&
-    obj.timeout === 30000
-  ) {
-    obj = { ...obj, timeout: 120000 };
-  }
-
-  return obj;
+  return result;
 };
 
-export const scrapeOptions = baseScrapeOptions
-  .strict(strictMessage)
+export const extractTransform = (
+  obj?: ScrapeOptionsBase,
+): ScrapeOptionsBase | undefined => {
+  if (!obj) {
+    return undefined;
+  }
+  return extractTransformRequired(obj);
+};
+
+export const scrapeOptions = strictWithMessage(baseScrapeOptions)
   .refine(
     obj => {
-      if (!obj.actions) return true;
+      if (!obj.actions) {
+        return true;
+      }
       return (
         calculateTotalWaitTime(obj.actions, obj.waitFor) <=
         ACTIONS_MAX_WAIT_TIME * 1000
@@ -465,153 +1041,167 @@ export const scrapeOptions = baseScrapeOptions
     },
   )
   .refine(waitForRefine, waitForRefineOpts)
-  .transform(extractTransform);
+  .transform(extractTransformRequired);
 
 export type BaseScrapeOptions = z.infer<typeof baseScrapeOptions>;
 
 export type ScrapeOptions = BaseScrapeOptions;
 
-const ajv = new Ajv();
+export type UploadedParseFileKind = "html" | "pdf" | "document" | "image";
 
-export const extractOptions = z
-  .object({
-    urls: url
-      .array()
-      .max(10, "Maximum of 10 URLs allowed per request while in beta.")
-      .optional(),
-    prompt: z.string().max(10000).optional(),
-    systemPrompt: z.string().max(10000).optional(),
-    schema: z
-      .any()
-      .optional()
-      .refine(
-        val => {
-          if (!val) return true; // Allow undefined schema
-          try {
-            const validate = ajv.compile(val);
-            return typeof validate === "function";
-          } catch (e) {
-            return false;
-          }
-        },
-        {
-          message: "Invalid JSON schema.",
-        },
-      ),
-    limit: z.number().int().positive().finite().safe().optional(),
-    ignoreSitemap: z.boolean().default(false),
-    includeSubdomains: z.boolean().default(true),
-    allowExternalLinks: z.boolean().default(false),
-    enableWebSearch: z.boolean().default(false),
-    scrapeOptions: baseScrapeOptions
-      .default({ onlyMainContent: false })
-      .optional(),
-    origin: z.string().optional().default("api"),
-    integration: integrationSchema.optional().transform(val => val || null),
-    urlTrace: z.boolean().default(false),
-    timeout: z.number().int().positive().finite().safe().optional(),
-    agent: agentOptionsExtract.optional(),
-    __experimental_streamSteps: z.boolean().default(false),
-    __experimental_llmUsage: z.boolean().default(false),
-    __experimental_showSources: z.boolean().default(false),
-    showSources: z.boolean().default(false),
-    __experimental_cacheKey: z.string().optional(),
-    __experimental_cacheMode: z
-      .enum(["direct", "save", "load"])
-      .default("direct")
-      .optional(),
-    __experimental_showCostTracking: z.boolean().default(false),
-    ignoreInvalidURLs: z.boolean().default(true),
-    webhook: webhookSchema.optional(),
-  })
-  .strict(strictMessage)
-  .refine(obj => obj.urls || obj.prompt, {
-    message: "Either 'urls' or 'prompt' must be provided.",
-  })
-  .transform(obj => ({
-    ...obj,
-    allowExternalLinks: obj.allowExternalLinks || obj.enableWebSearch,
-  }))
-  .refine(
-    x => (x.scrapeOptions ? waitForRefine(x.scrapeOptions) : true),
-    waitForRefineOpts,
-  )
-  .transform(x => ({
-    ...x,
-    scrapeOptions: x.scrapeOptions
-      ? extractTransform(x.scrapeOptions)
-      : x.scrapeOptions,
-  }));
+export type UploadedParseFile = {
+  buffer: Buffer;
+  filename: string;
+  contentType?: string;
+  kind?: UploadedParseFileKind;
+};
 
-export type ExtractOptions = z.infer<typeof extractOptions>;
-export const extractRequestSchema = extractOptions;
-export type ExtractRequest = z.infer<typeof extractRequestSchema>;
-export type ExtractRequestInput = z.input<typeof extractRequestSchema>;
+const scrapeRequestSchemaBase = baseScrapeOptions.safeExtend({
+  url: URL,
+  origin: z.string().prefault("api"),
+  integration: integrationSchema.optional().transform(val => val || null),
+  zeroDataRetention: z.boolean().optional(),
+});
 
-export const scrapeRequestSchema = baseScrapeOptions
-  .extend({
-    url,
-    origin: z.string().optional().default("api"),
-    integration: integrationSchema.optional().transform(val => val || null),
-    zeroDataRetention: z.boolean().optional(),
-  })
-  .strict(strictMessage)
+export const scrapeRequestSchema = strictWithMessage(scrapeRequestSchemaBase)
   .refine(waitForRefine, waitForRefineOpts)
-  .transform(extractTransform);
+  .transform(extractTransformRequired);
 
 export type ScrapeRequest = z.infer<typeof scrapeRequestSchema>;
-export type ScrapeRequestInput = z.input<typeof scrapeRequestSchema>;
+// Use z.input on the base schema before strict() to preserve optional fields with defaults
+// This is needed because zod v4's .strict() changes type inference for optional fields
+// We explicitly make formats optional since it has .prefault() which should make it optional
+export type ScrapeRequestInput = Omit<
+  z.input<typeof baseScrapeOptions>,
+  "formats"
+> & {
+  formats?: z.input<typeof baseScrapeOptions>["formats"];
+} & {
+  url: z.input<typeof URL>;
+  origin?: string;
+  integration?: z.input<typeof integrationSchema> | null;
+  zeroDataRetention?: boolean;
+};
 
-export const batchScrapeRequestSchema = baseScrapeOptions
-  .extend({
-    urls: url.array(),
-    origin: z.string().optional().default("api"),
+const uploadedParseFileObjectSchema = z.object({
+  buffer: z.custom<Buffer>(value => Buffer.isBuffer(value)),
+  filename: z.string().refine(name => name.trim().length > 0),
+  contentType: z.string().optional(),
+  kind: z.enum(["html", "pdf", "document", "image"]).optional(),
+});
+
+const uploadedParseFileSchema = z.custom<UploadedParseFile>(
+  value => uploadedParseFileObjectSchema.safeParse(value).success,
+  {
+    error: "A file upload is required.",
+  },
+);
+
+const parseRequestSchemaBase = baseScrapeOptions.safeExtend({
+  origin: z.string().prefault("api"),
+  integration: integrationSchema.optional().transform(val => val || null),
+  zeroDataRetention: z.boolean().optional(),
+  file: uploadedParseFileSchema,
+});
+
+export const parseRequestSchema = strictWithMessage(parseRequestSchemaBase)
+  .refine(
+    x => !x.formats.some(format => format.type === "rawBase64"),
+    "The rawBase64 format is not supported for parse uploads",
+  )
+  .refine(
+    x => !x.formats.some(format => format.type === "network"),
+    "The network format is not supported for parse uploads",
+  )
+  .refine(waitForRefine, waitForRefineOpts)
+  .transform(x => {
+    const { file, ...scrapeLike } = x;
+    return {
+      ...extractTransformRequired(scrapeLike),
+      file,
+    };
+  });
+
+export type ParseRequest = z.infer<typeof parseRequestSchema>;
+export type ParseRequestInput = z.input<typeof parseRequestSchemaBase>;
+
+const batchScrapeRequestSchemaBase = baseScrapeOptions.safeExtend({
+  urls: URL.array().min(1),
+  origin: z.string().prefault("api"),
+  integration: integrationSchema.optional().transform(val => val || null),
+  webhook: webhookSchema.optional(),
+  appendToId: z.uuid().optional(),
+  ignoreInvalidURLs: z.boolean().prefault(true),
+  maxConcurrency: z.int().positive().optional(),
+  zeroDataRetention: z.boolean().optional(),
+});
+
+export const batchScrapeRequestSchema = strictWithMessage(
+  batchScrapeRequestSchemaBase,
+)
+  .refine(waitForRefine, waitForRefineOpts)
+  .transform(extractTransformRequired);
+
+const batchScrapeRequestSchemaNoURLValidationBase =
+  baseScrapeOptions.safeExtend({
+    urls: z.string().array().min(1),
+    origin: z.string().prefault("api"),
     integration: integrationSchema.optional().transform(val => val || null),
     webhook: webhookSchema.optional(),
-    appendToId: z.string().uuid().optional(),
-    ignoreInvalidURLs: z.boolean().default(true),
-    maxConcurrency: z.number().positive().int().optional(),
+    appendToId: z.uuid().optional(),
+    ignoreInvalidURLs: z.boolean().prefault(true),
+    maxConcurrency: z.int().positive().optional(),
     zeroDataRetention: z.boolean().optional(),
-  })
-  .strict(strictMessage)
-  .refine(waitForRefine, waitForRefineOpts)
-  .transform(extractTransform);
+  });
 
-export const batchScrapeRequestSchemaNoURLValidation = baseScrapeOptions
-  .extend({
-    urls: z.string().array(),
-    origin: z.string().optional().default("api"),
-    integration: integrationSchema.optional().transform(val => val || null),
-    webhook: webhookSchema.optional(),
-    appendToId: z.string().uuid().optional(),
-    ignoreInvalidURLs: z.boolean().default(true),
-    maxConcurrency: z.number().positive().int().optional(),
-    zeroDataRetention: z.boolean().optional(),
-  })
-  .strict(strictMessage)
+export const batchScrapeRequestSchemaNoURLValidation = strictWithMessage(
+  batchScrapeRequestSchemaNoURLValidationBase,
+)
   .refine(waitForRefine, waitForRefineOpts)
-  .transform(extractTransform);
+  .transform(extractTransformRequired);
 
 export type BatchScrapeRequest = z.infer<typeof batchScrapeRequestSchema>;
-export type BatchScrapeRequestInput = z.input<typeof batchScrapeRequestSchema>;
+// Use z.input on the base schema before strict() to preserve optional fields with defaults
+// We explicitly make formats optional since it has .prefault() which should make it optional
+export type BatchScrapeRequestInput = Omit<
+  z.input<typeof baseScrapeOptions>,
+  "formats"
+> & {
+  formats?: z.input<typeof baseScrapeOptions>["formats"];
+} & {
+  urls: Array<z.input<typeof URL>>;
+  origin?: string;
+  integration?: z.input<typeof integrationSchema> | null;
+  webhook?: z.input<typeof webhookSchema>;
+  appendToId?: string;
+  ignoreInvalidURLs?: boolean;
+  maxConcurrency?: number;
+  zeroDataRetention?: boolean;
+};
 
-const crawlerOptions = z
-  .object({
-    includePaths: z.string().array().default([]),
-    excludePaths: z.string().array().default([]),
-    maxDiscoveryDepth: z.number().optional(),
-    limit: z.number().default(10000), // default?
-    crawlEntireDomain: z.boolean().optional(),
-    allowExternalLinks: z.boolean().default(false),
-    allowSubdomains: z.boolean().default(false),
-    ignoreRobotsTxt: z.boolean().default(false),
-    sitemap: z.enum(["skip", "include"]).default("include"),
-    deduplicateSimilarURLs: z.boolean().default(true),
-    ignoreQueryParameters: z.boolean().default(false),
-    regexOnFullURL: z.boolean().default(false),
-    delay: z.number().positive().optional(),
-  })
-  .strict(strictMessage);
+export const crawlerOptions = z.strictObject({
+  includePaths: pathPatternsSchema.prefault([]),
+  excludePaths: pathPatternsSchema.prefault([]),
+  maxDiscoveryDepth: z.number().optional(),
+  limit: z.number().prefault(10_000), // default?
+  crawlEntireDomain: z.boolean().optional(),
+  allowExternalLinks: z.boolean().prefault(false),
+  allowSubdomains: z.boolean().prefault(false),
+  ignoreRobotsTxt: z.boolean().prefault(false),
+  robotsUserAgent: z.string().optional(),
+  sitemap: z.enum(["skip", "include", "only"]).prefault("include"),
+  deduplicateSimilarURLs: z.boolean().prefault(true),
+  ignoreQueryParameters: z.boolean().prefault(false),
+  regexOnFullURL: z.boolean().prefault(false),
+  delay: z
+    .number()
+    .positive()
+    .max(
+      60,
+      "The delay parameter is measured in seconds and cannot exceed 60 seconds.",
+    )
+    .optional(),
+});
 
 // export type CrawlerOptions = {
 //   includePaths?: string[];
@@ -625,24 +1215,29 @@ const crawlerOptions = z
 
 export type CrawlerOptions = z.infer<typeof crawlerOptions>;
 
-export const crawlRequestSchema = crawlerOptions
-  .extend({
-    url,
-    origin: z.string().optional().default("api"),
-    integration: integrationSchema.optional().transform(val => val || null),
-    scrapeOptions: baseScrapeOptions.default({}),
-    webhook: webhookSchema.optional(),
-    limit: z.number().default(10000),
-    maxConcurrency: z.number().positive().int().optional(),
-    zeroDataRetention: z.boolean().optional(),
-    prompt: z.string().max(10000).optional(),
+const crawlRequestSchemaBase = crawlerOptions.extend({
+  url: URL,
+  origin: z.string().prefault("api"),
+  integration: integrationSchema.optional().transform(val => val || null),
+  scrapeOptions: baseScrapeOptions.prefault(() => baseScrapeOptions.parse({})),
+  webhook: webhookSchema.optional(),
+  limit: z.number().prefault(10_000),
+  maxConcurrency: z.int().positive().optional(),
+  zeroDataRetention: z.boolean().optional(),
+  prompt: z.string().max(10_000).optional(),
+});
+
+export const crawlRequestSchema = strictWithMessage(crawlRequestSchemaBase)
+  .superRefine((x, ctx) => {
+    addPathRegexIssues(x, ctx);
   })
-  .strict(strictMessage)
   .refine(x => waitForRefine(x.scrapeOptions), waitForRefineOpts)
   .transform(x => {
+    const scrapeOptionsValue = x.scrapeOptions ?? baseScrapeOptions.parse({});
     return {
       ...x,
-      scrapeOptions: extractTransform(x.scrapeOptions),
+      url: x.url,
+      scrapeOptions: extractTransformRequired(scrapeOptionsValue),
     };
   });
 
@@ -661,26 +1256,31 @@ export const crawlRequestSchema = crawlerOptions
 export type CrawlRequest = z.infer<typeof crawlRequestSchema>;
 export type CrawlRequestInput = z.input<typeof crawlRequestSchema>;
 
-export const MAX_MAP_LIMIT = 100000;
+export const MAX_MAP_LIMIT = 100_000;
 
-export const mapRequestSchema = crawlerOptions
+const mapRequestSchemaBase = crawlerOptions
   .omit({ sitemap: true, ignoreQueryParameters: true })
   .extend({
-    url,
-    origin: z.string().optional().default("api"),
+    url: URL,
+    origin: z.string().prefault("api"),
     integration: integrationSchema.optional().transform(val => val || null),
-    includeSubdomains: z.boolean().default(true),
-    ignoreQueryParameters: z.boolean().default(true),
+    includeSubdomains: z.boolean().prefault(true),
+    ignoreQueryParameters: z.boolean().prefault(true),
     search: z.string().optional(),
-    sitemap: z.enum(["only", "include", "skip"]).default("include"),
-    limit: z.number().min(1).max(MAX_MAP_LIMIT).default(5000),
+    sitemap: z.enum(["only", "include", "skip"]).prefault("include"),
+    limit: z.number().min(1).max(MAX_MAP_LIMIT).prefault(5000),
     timeout: z.number().positive().finite().optional(),
     useMock: z.string().optional(),
-    filterByPath: z.boolean().default(true),
-    useIndex: z.boolean().default(true),
+    filterByPath: z.boolean().prefault(true),
     location: locationSchema,
-  })
-  .strict(strictMessage);
+    headers: z.record(z.string(), z.string()).optional(),
+  });
+
+export const mapRequestSchema = strictWithMessage(
+  mapRequestSchemaBase,
+).superRefine((x, ctx) => {
+  addPathRegexIssues(x, ctx);
+});
 
 // export type MapRequest = {
 //   url: string;
@@ -690,116 +1290,142 @@ export const mapRequestSchema = crawlerOptions
 export type MapRequest = z.infer<typeof mapRequestSchema>;
 export type MapRequestInput = z.input<typeof mapRequestSchema>;
 
-export type Document = {
+export interface DocumentAlternateLink {
+  href: string;
+  hreflang?: string;
+  type?: string;
+  title?: string;
+}
+
+export interface DocumentHeading {
+  level: 1 | 2 | 3 | 4 | 5 | 6;
+  text: string;
+}
+
+export interface DocumentMetadata {
+  title?: string;
+  description?: string;
+  language?: string;
+  keywords?: string;
+  robots?: string;
+  canonicalUrl?: string;
+  author?: string;
+  alternates?: Array<DocumentAlternateLink>;
+  headings?: Array<DocumentHeading>;
+  jsonLd?: Array<JsonObject>;
+  markdownSource?: MarkdownSource;
+  ogTitle?: string;
+  ogDescription?: string;
+  ogUrl?: string;
+  ogImage?: string;
+  ogAudio?: string;
+  ogDeterminer?: string;
+  ogLocale?: string;
+  ogLocaleAlternate?: Array<string>;
+  ogSiteName?: string;
+  ogVideo?: string;
+  favicon?: string;
+  dcTermsCreated?: string;
+  dcDateCreated?: string;
+  dcDate?: string;
+  dcTermsType?: string;
+  dcType?: string;
+  dcTermsAudience?: string;
+  dcTermsSubject?: string;
+  dcSubject?: string;
+  dcDescription?: string;
+  dcTermsKeywords?: string;
+  modifiedTime?: string;
+  publishedTime?: string;
+  articleTag?: string;
+  articleSection?: string;
+  url?: string;
+  sourceURL?: string;
+  statusCode: number;
+  scrapeId?: string;
+  error?: string;
+  numPages?: number;
+  totalPages?: number;
+  contentType?: string;
+  etag?: string;
+  timezone?: string;
+  proxyUsed: "basic" | "stealth";
+  cacheState?: "hit" | "miss";
+  cachedAt?: string;
+  creditsUsed?: number;
+  postprocessorsUsed?: Array<string>;
+  indexId?: string; // ID used to store the document in the index (GCS)
+  concurrencyLimited?: boolean;
+  concurrencyQueueDurationMs?: number;
+  partial?: boolean;
+  timedOutFormats?: Array<string>;
+}
+
+export interface ActionOutcome {
+  index: number;
+  type: Action["type"] | (string & {});
+  status: "applied" | "failed" | "skipped";
+  durationMs: number;
+  error?: string;
+}
+
+export interface Document {
   title?: string;
   description?: string;
   url?: string;
   markdown?: string;
   html?: string;
   rawHtml?: string;
-  links?: string[];
-  images?: string[];
+  rawBase64?: string;
+  links?: Array<string>;
+  linksWithText?: Array<LinkWithText>;
+  images?: Array<string>;
+  imageDetails?: Array<DetailedImage>;
+  emails?: Array<string>;
+  phoneNumbers?: Array<string>;
   screenshot?: string;
-  extract?: any;
-  json?: any;
+  extract?: StrictJsonValue;
+  json?: StrictJsonValue;
+  parsed?: ParsedResult;
   summary?: string;
+  answer?: string;
   warning?: string;
-  attributes?: {
+  attributes?: Array<{
     selector: string;
     attribute: string;
-    values: string[];
-  }[];
+    values: Array<string>;
+  }>;
   actions?: {
-    screenshots?: string[];
-    scrapes?: ScrapeActionContent[];
-    javascriptReturns?: {
+    screenshots?: Array<string>;
+    scrapes?: Array<ScrapeActionContent>;
+    javascriptReturns?: Array<{
       type: string;
       value: unknown;
-    }[];
-    pdfs?: string[];
+    }>;
+    pdfs?: Array<string>;
+    outcomes?: Array<ActionOutcome>;
   };
-  changeTracking?: {
-    previousScrapeAt: string | null;
-    changeStatus: "new" | "same" | "changed" | "removed";
-    visibility: "visible" | "hidden";
-    diff?: {
-      text: string;
-      json: {
-        files: Array<{
-          from: string | null;
-          to: string | null;
-          chunks: Array<{
-            content: string;
-            changes: Array<{
-              type: string;
-              normal?: boolean;
-              ln?: number;
-              ln1?: number;
-              ln2?: number;
-              content: string;
-            }>;
-          }>;
-        }>;
-      };
-    };
-    json?: any;
-  };
-  metadata: {
-    title?: string;
-    description?: string;
-    language?: string;
-    keywords?: string;
-    robots?: string;
-    ogTitle?: string;
-    ogDescription?: string;
-    ogUrl?: string;
-    ogImage?: string;
-    ogAudio?: string;
-    ogDeterminer?: string;
-    ogLocale?: string;
-    ogLocaleAlternate?: string[];
-    ogSiteName?: string;
-    ogVideo?: string;
-    favicon?: string;
-    dcTermsCreated?: string;
-    dcDateCreated?: string;
-    dcDate?: string;
-    dcTermsType?: string;
-    dcType?: string;
-    dcTermsAudience?: string;
-    dcTermsSubject?: string;
-    dcSubject?: string;
-    dcDescription?: string;
-    dcTermsKeywords?: string;
-    modifiedTime?: string;
-    publishedTime?: string;
-    articleTag?: string;
-    articleSection?: string;
-    url?: string;
-    sourceURL?: string;
-    statusCode: number;
-    scrapeId?: string;
-    error?: string;
-    numPages?: number;
-    contentType?: string;
-    proxyUsed: "basic" | "stealth";
-    cacheState?: "hit" | "miss";
-    cachedAt?: string;
-    creditsUsed?: number;
-    // [key: string]: string | string[] | number | { smartScrape: number; other: number; total: number } | undefined;
-  };
+  network?: Array<NetworkResponse>;
+  metadata: DocumentMetadata;
   serpResults?: {
     title: string;
     description: string;
     url: string;
   };
-};
+}
 
 export type ErrorResponse = {
   success: false;
-  code?: ErrorCodes;
+  code?: ErrorCode;
   error: string;
-  details?: any;
+  details?: unknown;
+  sponsor_status?: string;
+  login_url?: string;
+  replacement?: string;
+  documentation_url?: string;
+  retry_after_seconds?: number;
+  /** The job the failed request created, when it got far enough to have one. */
+  jobId?: string;
 };
 
 export type ScrapeResponse =
@@ -807,55 +1433,11 @@ export type ScrapeResponse =
   | {
       success: true;
       warning?: string;
-      data: Document;
+      data: Document & {
+        tools?: Array<unknown>;
+      };
       scrape_id?: string;
     };
-
-export interface ScrapeResponseRequestTest {
-  statusCode: number;
-  body: ScrapeResponse;
-  error?: string;
-}
-
-export interface URLTrace {
-  url: string;
-  status: "mapped" | "scraped" | "error";
-  timing: {
-    discoveredAt: string;
-    scrapedAt?: string;
-    completedAt?: string;
-  };
-  error?: string;
-  warning?: string;
-  contentStats?: {
-    rawContentLength: number;
-    processedContentLength: number;
-    tokensUsed: number;
-  };
-  relevanceScore?: number;
-  usedInCompletion?: boolean;
-  extractedFields?: string[];
-}
-
-export interface ExtractResponse {
-  success: boolean;
-  error?: string;
-  data?: any;
-  scrape_id?: string;
-  id?: string;
-  warning?: string;
-  urlTrace?: URLTrace[];
-  sources?: {
-    [key: string]: string[];
-  };
-  tokensUsed?: number;
-}
-
-export interface ExtractResponseRequestTest {
-  statusCode: number;
-  body: ExtractResponse;
-  error?: string;
-}
 
 export type CrawlResponse =
   | ErrorResponse
@@ -871,7 +1453,7 @@ export type BatchScrapeResponse =
       success: true;
       id: string;
       url: string;
-      invalidURLs?: string[];
+      invalidURLs?: Array<string>;
     };
 
 // Map document interface (transitioned from v1)
@@ -883,10 +1465,13 @@ export interface MapDocument {
 
 // V2 Map Response with dictionary format
 export type MapResponse =
-  | ErrorResponse
+  | (ErrorResponse & { id?: string })
   | {
       success: true;
-      links?: MapDocument[];
+      id: string;
+      links?: Array<MapDocument>;
+      sitemapFound?: boolean;
+      warning?: string;
     };
 
 export type CrawlStatusParams = {
@@ -902,7 +1487,7 @@ export type ConcurrencyCheckResponse =
   | {
       success: true;
       concurrency: number;
-      maxConcurrency: number;
+      maxConcurrency: number | null;
     };
 
 export type CrawlStatusResponse =
@@ -914,66 +1499,238 @@ export type CrawlStatusResponse =
       total: number;
       creditsUsed: number;
       expiresAt: string;
+      createdAt?: string;
+      completedAt?: string;
+      duration?: number;
       next?: string;
-      data: Document[];
+      data: Array<Document>;
+      warning?: string;
+    }
+  | {
+      success: false;
+      status: "failed";
+      error: string;
+      completed: number;
+      total: number;
+      creditsUsed: number;
+      expiresAt: string;
+      createdAt?: string;
+      completedAt?: string;
+      duration?: number;
+      data: Array<Document>;
     };
 
 export type OngoingCrawlsResponse =
   | ErrorResponse
   | {
       success: true;
-      crawls: {
+      crawls: Array<{
         id: string;
         teamId: string;
         url: string;
         created_at: string;
         options: CrawlerOptions;
-      }[];
+      }>;
     };
 
 export type CrawlErrorsResponse =
   | ErrorResponse
   | {
-      errors: {
+      errors: Array<{
         id: string;
         timestamp?: string;
         url: string;
-        code?: ErrorCodes;
+        code?: ErrorCode;
         error: string;
-      }[];
-      robotsBlocked: string[];
+        requiresAction?: {
+          type: string;
+          terms?: string;
+          version?: string;
+          url?: string;
+          [key: string]: JsonValue | undefined;
+        };
+      }>;
+      robotsBlocked: Array<string>;
     };
 
 type AuthObject = {
   team_id: string;
+  org_id?: string | null;
+  // Set only by authMiddleware from the raw request; controllers may re-parse
+  // the body and drop `__agentInterop`, so read this instead.
+  agentInterop?: AgentInteropStatus;
+  // Set only by authMiddleware, from the hosted MCP verification in
+  // supaAuthenticateUser, or from a trusted agent interop block for an agent
+  // run that verification started; never from an untrusted body or header.
+  hostedMcp?: boolean;
 };
 
 type Account = {
   remainingCredits: number;
 };
 
+export type AuthCreditUsageChunk = {
+  api_key?: string;
+  api_key_id: number;
+  api_key_id_text?: string;
+  team_id: string;
+  org_id: string;
+  flags: TeamFlags;
+
+  // teams.banned surfaced from auth_chunk_2: banned teams are rejected (403)
+  // in supaAuthenticateUser. Optional because pre-rollout cached ACUC entries
+  // and the bypass/preview mocks omit it (treated as not banned).
+  is_banned?: boolean;
+
+  // api_keys.expires_at; null or absent means the key never expires. Checked
+  // on every request, including cache hits.
+  expires_at?: string | Date | null;
+
+  // appended on JS-side
+  is_extract?: boolean;
+
+  // The team's effective Autumn limits and plan, always set by
+  // getACUC/getACUCTeam.
+  concurrency_limit: number;
+  rate_limit_multiplier: number;
+  is_paid_plan: boolean;
+  // The team's plan class before team flags are applied (see teamPlanClass):
+  // what planClassOf made of the org's billing record, or the keyless class
+  // on the chunk keyless auth builds.
+  plan_class?: TeamPlanClass;
+
+  // Agent signup: populated when the key is agent-provisioned
+  _agentSponsor?: {
+    status: "pending" | "verified" | "blocked";
+    verification_deadline: string;
+    email: string;
+  } | null;
+};
+
 export type TeamFlags = {
-  ignoreRobots?: boolean;
-  unblockedDomains?: string[];
+  exchangeRetrieve?: boolean;
+  alexandriaAutoTools?: boolean;
+  alexandriaToolFusion?: boolean;
+  // Search skips highlights entirely, including their index lookups.
+  skipSearchHighlights?: boolean;
+  ignoreRobots?: "disabled" | "allowed" | "forced";
+  customRobotsAgent?: "disabled" | "allowed";
+  threatProtection?: "disabled" | "allowed" | "forced";
+  safeMode?: boolean;
+  safeModeConfig?: {
+    allowBypassSafeMode?: boolean;
+    lockdown?: boolean;
+    domainControls?: boolean;
+    enforceRobots?: boolean;
+    disableStealthProxy?: boolean;
+    disableAuthentication?: boolean;
+    disableSiteHandling?: boolean;
+    exposeWebdriver?: boolean;
+    useHeadlessUserAgent?: boolean;
+    disablePlatformSelection?: boolean;
+    disableCountrySelection?: boolean;
+    disableAutomaticReferrer?: boolean;
+    respectPaywalls?: boolean;
+    allowlist?: Array<string>;
+  };
+  siemLogging?: boolean;
+  unblockedDomains?: Array<string>;
   forceZDR?: boolean;
   allowZDR?: boolean;
-  zdrCost?: number;
+  scrapeZDR?: "disabled" | "allowed" | "forced";
+  // Zero data retention for Alexandria provider tools and the Exchange proxy.
+  // Forced scrape ZDR implies it. Exchange is told per call by header.
+  alexandriaZDR?: "disabled" | "allowed" | "forced";
+  searchZDR?: "disabled" | "allowed" | "forced" | "forced-zdr" | "forced-anon";
+  /** Scrape only: credits added per page scraped under zero data retention. Does not apply to search. */
+  scrapeZdrCost?: number;
+  /** How long an agent run's ZDR result is kept, in minutes. Unset is the default (24 hours). */
+  agentZdrRetentionMinutes?: number;
   checkRobotsOnScrape?: boolean;
-  allowTeammateInvites?: boolean;
   crawlTtlHours?: number;
   ipWhitelist?: boolean;
+  // gates the per-team API key IP allowlist (ip_restriction_config table)
+  ipRestriction?: boolean;
+  // gates the per-key scope/format lockdown (key_restriction_config table)
+  keyRestriction?: boolean;
+  skipCountryCheck?: boolean;
+  bypassCreditChecks?: boolean;
+  debugBranding?: boolean;
+  // grants the privileged large-PDF size cap
+  largePdfs?: boolean;
+  // POST /v2/search/:jobId/feedback returns 403 TEAM_OPTED_OUT when true.
+  searchFeedbackOptOut?: boolean;
+  menuBeta?: boolean;
+  freshFeed?: boolean;
+  freshFeedCreditsPerRecord?: number;
+  freshFeedUpstream?: string;
+  freshFeedCollection?: string;
+  freshFeedFilters?: Record<string, string | undefined>;
+  professionalProfileCompanyDataBeta?: boolean;
+  // The org's DPA (or partner amendment) restricts how its data may be
+  // handled: it bars training, evals, sampling, shadow capture, and
+  // shared-index capture on its data.
+  dpaRestricted?: boolean;
+  // The org's contract bars training on its data: FirePDF never captures its
+  // documents (buildFirePdfTrainingCapture).
+  trainingRestricted?: boolean;
+  // Every request is processed by US-based vendors only. A route with no US
+  // vendor is refused or skipped with a warning.
+  usOnly?: boolean;
+  // Staff-set: the org has a signed contract on file.
+  signedContract?: boolean;
+  // Staff-set: the date range of the org's enterprise pilot, as ISO 8601
+  // strings. No endDate means the pilot has no end.
+  enterprisePilot?: { startDate?: string; endDate?: string } | null;
+  // Alexandria Verified: the dashboard's Verified pages open, and Exchange
+  // providers marked verifiedOnly (Yelp) execute. Org flag, overridable per team.
+  alexandriaVerified?: boolean;
+  // PDF and image parsing runs only on reserved processing capacity. A parse
+  // that cannot be kept there is refused.
+  reservedCapacity?: boolean;
+  // Per-team extensions past a deprecation's sunset (lib/deprecations.ts):
+  // surface or entry key to the YYYY-MM-DD or UTC timestamp it runs until.
+  deprecationExtensions?: Record<string, string>;
+  organizationDataSourceAccess?: Record<
+    string,
+    {
+      status?: "enabled" | "disabled" | "suspended" | string | null;
+      termsKey?: string | null;
+      termsVersion?: string | null;
+      termsAcceptedAt?: string | null;
+      enabledAt?: string | null;
+      disabledAt?: string | null;
+      disabledReason?: string | null;
+    }
+  >;
+  // routes the team's new queue work to the FoundationDB backend
+  nuqFdb?: boolean;
+  /**
+   * Per-endpoint rate-limit overrides, in requests per minute. A value here
+   * replaces the computed limit for that mode, so the Autumn multiplier is
+   * not applied.
+   */
+  rateLimitOverrides?: Partial<Record<RateLimiterMode, number>>;
 } | null;
 
+export type AuthCreditUsageChunkFromTeam = Omit<
+  AuthCreditUsageChunk,
+  "api_key"
+>;
+
+export type DefaultRequestParams = Request["params"];
+
 export interface RequestWithMaybeACUC<
-  ReqParams = {},
+  ReqParams = DefaultRequestParams,
   ReqBody = undefined,
   ResBody = undefined,
 > extends Request<ReqParams, ReqBody, ResBody> {
   acuc?: AuthCreditUsageChunk;
+  zdrPolicy?: unknown;
 }
 
 export interface RequestWithMaybeAuth<
-  ReqParams = {},
+  ReqParams = DefaultRequestParams,
   ReqBody = undefined,
   ResBody = undefined,
 > extends RequestWithMaybeACUC<ReqParams, ReqBody, ResBody> {
@@ -982,7 +1739,7 @@ export interface RequestWithMaybeAuth<
 }
 
 export interface RequestWithAuth<
-  ReqParams = {},
+  ReqParams = DefaultRequestParams,
   ReqBody = undefined,
   ResBody = undefined,
 > extends RequestWithMaybeACUC<ReqParams, ReqBody, ResBody> {
@@ -990,24 +1747,19 @@ export interface RequestWithAuth<
   account?: Account;
 }
 
-export interface ResponseWithSentry<ResBody = undefined>
-  extends Response<ResBody> {
-  sentry?: string;
-}
-
 export function toV0CrawlerOptions(x: CrawlerOptions) {
   return {
     includes: x.includePaths,
     excludes: x.excludePaths,
-    maxCrawledLinks: x.limit,
     maxDepth: 9999,
     limit: x.limit,
-    generateImgAltText: false,
     allowBackwardCrawling: x.crawlEntireDomain,
     allowExternalContentLinks: x.allowExternalLinks,
     allowSubdomains: x.allowSubdomains,
     ignoreRobotsTxt: x.ignoreRobotsTxt,
+    robotsUserAgent: x.robotsUserAgent,
     ignoreSitemap: x.sitemap === "skip",
+    sitemapOnly: x.sitemap === "only",
     deduplicateSimilarURLs: x.deduplicateSimilarURLs,
     ignoreQueryParameters: x.ignoreQueryParameters,
     regexOnFullURL: x.regexOnFullURL,
@@ -1017,51 +1769,40 @@ export function toV0CrawlerOptions(x: CrawlerOptions) {
   };
 }
 
-export function toV2CrawlerOptions(x: any): CrawlerOptions {
+export function toV2CrawlerOptions(
+  x: JobCrawlerOptions & {
+    includes?: Array<string>;
+    excludes?: Array<string>;
+    limit?: number;
+    allowBackwardCrawling?: boolean;
+    allowExternalContentLinks?: boolean;
+    allowSubdomains?: boolean;
+    ignoreRobotsTxt?: boolean;
+    robotsUserAgent?: string;
+    sitemapOnly?: boolean;
+    ignoreSitemap?: boolean;
+    deduplicateSimilarURLs?: boolean;
+    ignoreQueryParameters?: boolean;
+    regexOnFullURL?: boolean;
+    maxDiscoveryDepth?: number;
+    delay?: number;
+  },
+): CrawlerOptions {
   return {
-    includePaths: x.includes,
-    excludePaths: x.excludes,
-    limit: x.limit,
-    crawlEntireDomain: x.allowBackwardCrawling,
-    allowExternalLinks: x.allowExternalContentLinks,
-    allowSubdomains: x.allowSubdomains,
-    ignoreRobotsTxt: x.ignoreRobotsTxt,
-    sitemap: x.ignoreSitemap ? "skip" : "include",
-    deduplicateSimilarURLs: x.deduplicateSimilarURLs,
-    ignoreQueryParameters: x.ignoreQueryParameters,
-    regexOnFullURL: x.regexOnFullURL,
+    includePaths: x.includes ?? [],
+    excludePaths: x.excludes ?? [],
+    limit: x.limit ?? 10_000,
+    crawlEntireDomain: x.allowBackwardCrawling ?? false,
+    allowExternalLinks: x.allowExternalContentLinks ?? false,
+    allowSubdomains: x.allowSubdomains ?? false,
+    ignoreRobotsTxt: x.ignoreRobotsTxt ?? false,
+    robotsUserAgent: x.robotsUserAgent,
+    sitemap: x.sitemapOnly ? "only" : x.ignoreSitemap ? "skip" : "include",
+    deduplicateSimilarURLs: x.deduplicateSimilarURLs ?? false,
+    ignoreQueryParameters: x.ignoreQueryParameters ?? false,
+    regexOnFullURL: x.regexOnFullURL ?? false,
     maxDiscoveryDepth: x.maxDiscoveryDepth,
     delay: x.delay,
-  };
-}
-
-export function fromV0CrawlerOptions(
-  x: any,
-  teamId: string,
-): {
-  crawlOptions: CrawlerOptions;
-  internalOptions: InternalOptions;
-} {
-  return {
-    crawlOptions: crawlerOptions.parse({
-      includePaths: x.includes,
-      excludePaths: x.excludes,
-      limit: x.maxCrawledLinks ?? x.limit,
-      crawlEntireDomain: x.allowBackwardCrawling,
-      allowExternalLinks: x.allowExternalContentLinks,
-      allowSubdomains: x.allowSubdomains,
-      ignoreRobotsTxt: x.ignoreRobotsTxt,
-      sitemap: x.ignoreSitemap ? "skip" : "include",
-      deduplicateSimilarURLs: x.deduplicateSimilarURLs,
-      ignoreQueryParameters: x.ignoreQueryParameters,
-      regexOnFullURL: x.regexOnFullURL,
-      maxDiscoveryDepth: x.maxDiscoveryDepth,
-      delay: x.delay,
-    }),
-    internalOptions: {
-      v0CrawlOnlyUrls: x.returnOnlyUrls,
-      teamId,
-    },
   };
 }
 
@@ -1070,424 +1811,361 @@ export interface MapDocument {
   title?: string;
   description?: string;
 }
-export function fromV0ScrapeOptions(
-  pageOptions: PageOptions,
-  extractorOptions: ExtractorOptions | undefined,
-  timeout: number | undefined,
-  teamId: string,
-): { scrapeOptions: ScrapeOptions; internalOptions: InternalOptions } {
-  return {
-    scrapeOptions: scrapeOptions.parse({
-      formats: [
-        (pageOptions.includeMarkdown ?? true) ? ("markdown" as const) : null,
-        (pageOptions.includeHtml ?? false) ? ("html" as const) : null,
-        (pageOptions.includeRawHtml ?? false) ? ("rawHtml" as const) : null,
-        (pageOptions.screenshot ?? false) ? ("screenshot" as const) : null,
-        (pageOptions.fullPageScreenshot ?? false)
-          ? { type: "screenshot" as const, fullPage: true }
-          : null,
-        extractorOptions !== undefined &&
-        extractorOptions.mode.includes("llm-extraction")
-          ? {
-              type: "json" as const,
-              prompt: extractorOptions.userPrompt,
-              schema: extractorOptions.extractionSchema,
-            }
-          : null,
-        "links",
-      ].filter(x => x !== null),
-      waitFor: pageOptions.waitFor,
-      headers: pageOptions.headers,
-      includeTags:
-        typeof pageOptions.onlyIncludeTags === "string"
-          ? [pageOptions.onlyIncludeTags]
-          : pageOptions.onlyIncludeTags,
-      excludeTags:
-        typeof pageOptions.removeTags === "string"
-          ? [pageOptions.removeTags]
-          : pageOptions.removeTags,
-      onlyMainContent: pageOptions.onlyMainContent ?? false,
-      timeout: timeout,
-      parsers:
-        pageOptions.parsePDF !== undefined
-          ? pageOptions.parsePDF
-            ? ["pdf"]
-            : []
-          : undefined,
-      actions: pageOptions.actions,
-      location: pageOptions.geolocation,
-      skipTlsVerification: pageOptions.skipTlsVerification,
-      removeBase64Images: pageOptions.removeBase64Images,
-      mobile: pageOptions.mobile,
-      fastMode: pageOptions.useFastMode,
-    }),
-    internalOptions: {
-      atsv: pageOptions.atsv,
-      v0DisableJsDom: pageOptions.disableJsDom,
-      teamId,
-      ...(extractorOptions !== undefined &&
-      extractorOptions.mode.includes("llm-extraction")
-        ? {
-            v1JSONSystemPrompt: extractorOptions.extractionPrompt,
-          }
-        : {}),
-    },
-    // TODO: fallback, fetchPageContent, replaceAllPathsWithAbsolutePaths, includeLinks
-  };
-}
-
-export function fromV1ScrapeOptions(
-  v1ScrapeOptions: V1ScrapeOptions,
-  timeout: number | undefined,
-  teamId: string,
-): { scrapeOptions: ScrapeOptions; internalOptions: InternalOptions } {
-  const spreadScrapeOptions = { ...v1ScrapeOptions };
-  delete (spreadScrapeOptions as any).urls;
-  delete (spreadScrapeOptions as any).ignoreInvalidURLs;
-  delete (spreadScrapeOptions as any).url;
-  delete (spreadScrapeOptions as any).origin;
-  delete (spreadScrapeOptions as any).integration;
-  delete (spreadScrapeOptions as any).webhook;
-  delete (spreadScrapeOptions as any).zeroDataRetention;
-  delete (spreadScrapeOptions as any).maxConcurrency;
-  // v2 scrapeOptions schema is strict and does not include `agent`. We carry it via internalOptions below.
-  delete (spreadScrapeOptions as any).agent;
-
-  delete spreadScrapeOptions.__experimental_cache;
-  delete spreadScrapeOptions.jsonOptions;
-  delete spreadScrapeOptions.changeTrackingOptions;
-  delete spreadScrapeOptions.extract;
-  delete spreadScrapeOptions.geolocation;
-  delete (spreadScrapeOptions as any).parsePDF;
-
-  // Track the original format for v1 backward compatibility
-  // Check json first since when user specifies "json", both "json" and "extract" are present
-  // When user specifies "extract", only "extract" is present
-  let v1OriginalFormat: "extract" | "json" | undefined;
-  if (v1ScrapeOptions.formats.includes("json")) {
-    v1OriginalFormat = "json";
-  } else if (v1ScrapeOptions.formats.includes("extract")) {
-    v1OriginalFormat = "extract";
-  }
-
-  return {
-    scrapeOptions: scrapeOptions.parse({
-      ...spreadScrapeOptions,
-
-      ...(v1ScrapeOptions.__experimental_cache
-        ? {
-            maxAge: v1ScrapeOptions.maxAge ?? 4 * 60 * 60 * 1000, // 4 hours
-          }
-        : {}),
-      location: v1ScrapeOptions.location ?? v1ScrapeOptions.geolocation,
-      formats: v1ScrapeOptions.formats
-        .map(x => {
-          // json and extract is standardized down to extract fmt in v1 -- fine to take one and dismiss the other
-          if (x === "extract") {
-            const opts = v1ScrapeOptions.jsonOptions || v1ScrapeOptions.extract;
-            const fmt: JsonFormatWithOptions = {
-              type: "json",
-              schema: opts?.schema,
-              prompt: opts?.prompt,
-            };
-            return fmt;
-          } else if (x === "json") {
-            // If jsonOptions are provided with json format, create JsonFormatWithOptions
-            const opts = v1ScrapeOptions.jsonOptions;
-            if (opts) {
-              const fmt: JsonFormatWithOptions = {
-                type: "json",
-                schema: opts.schema,
-                prompt: opts.prompt,
-              };
-              return v1ScrapeOptions.formats.includes("extract") ? null : fmt;
-            }
-            return null;
-          } else if (x === "changeTracking") {
-            const opts = v1ScrapeOptions.changeTrackingOptions;
-            const fmt: ChangeTrackingFormatWithOptions = {
-              type: "changeTracking",
-              modes: opts?.modes ?? [],
-              tag: opts?.tag ?? null,
-              schema: opts?.schema,
-              prompt: opts?.prompt,
-            };
-            return fmt;
-          } else if (x === "screenshot@fullPage") {
-            return { type: "screenshot" as const, fullPage: true };
-          } else {
-            return x;
-          }
-        })
-        .filter(x => x !== null),
-      parsers:
-        v1ScrapeOptions.parsePDF !== undefined
-          ? v1ScrapeOptions.parsePDF
-            ? ["pdf"]
-            : []
-          : undefined,
-    }),
-    internalOptions: {
-      teamId,
-      v1Agent: v1ScrapeOptions.agent,
-      v1JSONSystemPrompt: (
-        v1ScrapeOptions.jsonOptions || v1ScrapeOptions.extract
-      )?.systemPrompt,
-      v1JSONAgent: (v1ScrapeOptions.jsonOptions || v1ScrapeOptions.extract)
-        ?.agent,
-      v1OriginalFormat,
-    },
-  };
-}
-
-export function fromV0Combo(
-  pageOptions: PageOptions,
-  extractorOptions: ExtractorOptions | undefined,
-  timeout: number | undefined,
-  crawlerOptions: any,
-  teamId: string,
-): { scrapeOptions: ScrapeOptions; internalOptions: InternalOptions } {
-  const { scrapeOptions, internalOptions: i1 } = fromV0ScrapeOptions(
-    pageOptions,
-    extractorOptions,
-    timeout,
-    teamId,
-  );
-  const { internalOptions: i2 } = fromV0CrawlerOptions(crawlerOptions, teamId);
-  return { scrapeOptions, internalOptions: Object.assign(i1, i2) };
-}
-
-export function toLegacyDocument(
-  document: Document,
-  internalOptions: InternalOptions,
-): V0Document | { url: string } {
-  if (internalOptions.v0CrawlOnlyUrls) {
-    return { url: document.metadata.sourceURL! };
-  }
-
-  return {
-    content: document.markdown!,
-    markdown: document.markdown!,
-    html: document.html,
-    rawHtml: document.rawHtml,
-    linksOnPage: document.links,
-    llm_extraction: document.extract,
-    metadata: {
-      ...document.metadata,
-      error: undefined,
-      statusCode: undefined,
-      pageError: document.metadata.error,
-      pageStatusCode: document.metadata.statusCode,
-      screenshot: document.screenshot,
-    },
-    actions: document.actions,
-    warning: document.warning,
-  };
-}
 
 // Search source type definitions
 // These allow fine-grained control over each search source type
 // Similar to how scrape formats work with jsonFormatWithOptions, etc.
 
-export const webSearchSourceOptions = z
-  .object({
-    type: z.literal("web"),
-    tbs: z.string().optional(), // Time-based search (e.g., "qdr:d" for past day)
-    filter: z.string().optional(), // Search filter
-    lang: z.string().optional(), // Language override for this source
-    country: z.string().optional(), // Country override for this source
-    location: z.string().optional(), // Location override for this source
-  })
-  .strict();
+const webSearchSourceOptions = z.strictObject({
+  type: z.literal("web"),
+  tbs: z.string().optional(), // Time-based search (e.g., "qdr:d" for past day)
+  filter: z.string().optional(), // Search filter
+  lang: z.string().optional(), // Language override for this source
+  country: z.string().optional(), // Country override for this source
+  location: z.string().optional(), // Location override for this source
+});
 
-export const imagesSearchSourceOptions = z
-  .object({
-    type: z.literal("images"),
-  })
-  .strict();
+const imagesSearchSourceOptions = z.strictObject({
+  type: z.literal("images"),
+});
 
-export const newsSearchSourceOptions = z
-  .object({
-    type: z.literal("news"),
-  })
-  .strict();
-
-export type WebSearchSourceOptions = z.infer<typeof webSearchSourceOptions>;
-export type ImagesSearchSourceOptions = z.infer<
-  typeof imagesSearchSourceOptions
->;
-export type NewsSearchSourceOptions = z.infer<typeof newsSearchSourceOptions>;
+const newsSearchSourceOptions = z.strictObject({
+  type: z.literal("news"),
+});
 
 // Category source type definitions
-export const githubCategoryOptions = z
-  .object({
-    type: z.literal("github"),
-  })
-  .strict();
+const pdfCategoryOptions = z.strictObject({
+  type: z.literal("pdf"),
+});
 
-export const researchCategoryOptions = z
-  .object({
-    type: z.literal("research"),
-  })
-  .strict();
+const searchDomainSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .refine(
+    value =>
+      /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$/.test(
+        value,
+      ),
+    "Domain must be a valid hostname without protocol or path",
+  );
 
-export type GithubCategoryOptions = z.infer<typeof githubCategoryOptions>;
-export type ResearchCategoryOptions = z.infer<typeof researchCategoryOptions>;
+export function isValidIsoCalendarDate(value: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) {
+    return false;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (year < 1000 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return false;
+  }
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  return (
+    parsed.getUTCFullYear() === year &&
+    parsed.getUTCMonth() === month - 1 &&
+    parsed.getUTCDate() === day
+  );
+}
 
-export const searchRequestSchema = z
-  .object({
-    query: z.string(),
-    limit: z
-      .number()
-      .int()
-      .positive()
-      .finite()
-      .safe()
-      .max(100)
-      .optional()
-      .default(5),
-    tbs: z.string().optional(),
-    filter: z.string().optional(),
-    sources: z
-      .union([
-        // Array of strings (simple format)
-        z.array(z.enum(["web", "images", "news"])),
-        // Array of objects (advanced format)
-        z.array(
-          z.union([
-            webSearchSourceOptions,
-            imagesSearchSourceOptions,
-            newsSearchSourceOptions,
-          ]),
-        ),
-      ])
-      .optional()
-      .default(["web"]),
-    categories: z
-      .union([
-        // Array of strings (simple format)
-        z.array(z.enum(["github", "research"])),
-        // Array of objects (advanced format)
-        z.array(z.union([githubCategoryOptions, researchCategoryOptions])),
-      ])
-      .optional(),
-    lang: z.string().optional().default("en"),
-    country: z.string().optional().default("us"),
-    location: z.string().optional(),
-    origin: z.string().optional().default("api"),
-    integration: integrationSchema.optional().transform(val => val || null),
-    timeout: z.number().int().positive().finite().safe().default(60000),
-    ignoreInvalidURLs: z.boolean().optional().default(false),
-    asyncScraping: z.boolean().optional().default(false),
-    __searchPreviewToken: z.string().optional(),
-    scrapeOptions: baseScrapeOptions
-      .extend({
-        formats: z
-          .preprocess(
-            val => {
-              if (!Array.isArray(val)) return val;
-              return val.map(format => {
-                if (typeof format === "string") {
-                  return { type: format };
-                }
-                return format;
-              });
-            },
-            z
-              .union([
-                z.object({ type: z.literal("markdown") }),
-                z.object({ type: z.literal("html") }),
-                z.object({ type: z.literal("rawHtml") }),
-                z.object({ type: z.literal("links") }),
-                z.object({ type: z.literal("images") }),
-                z.object({ type: z.literal("summary") }),
-                jsonFormatWithOptions,
-                screenshotFormatWithOptions,
-              ])
-              .array()
-              .optional()
-              .default([]),
-          )
-          .refine(x => {
-            return x.filter(f => f.type === "screenshot").length <= 1;
-          }, "You may only specify one screenshot format"),
-      })
-      .default({}),
+export const isoDateStringSchema = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be in YYYY-MM-DD format")
+  .refine(isValidIsoCalendarDate, "Date must be a valid calendar date");
+
+export const searchDateSchema = z
+  .strictObject({
+    from: isoDateStringSchema.optional(),
+    to: isoDateStringSchema.optional(),
   })
-  .strict(
-    "Unrecognized key in body -- please review the v1 API documentation for request body changes",
+  .refine(
+    d => d.from !== undefined || d.to !== undefined,
+    "date must specify at least one of from or to",
+  )
+  .refine(
+    d => d.from === undefined || d.to === undefined || d.from <= d.to,
+    "date.from must be on or before date.to",
+  );
+
+export type SearchDateRange = z.infer<typeof searchDateSchema>;
+
+function isoDateToCdrDate(isoDate: string): string {
+  const [year, month, day] = isoDate.split("-");
+  return `${month}/${day}/${year}`;
+}
+
+export function formatDateRangeToTbs(date: SearchDateRange): string {
+  const parts = ["cdr:1"];
+  if (date.from !== undefined) {
+    parts.push(`cd_min:${isoDateToCdrDate(date.from)}`);
+  }
+  if (date.to !== undefined) {
+    parts.push(`cd_max:${isoDateToCdrDate(date.to)}`);
+  }
+  return parts.join(",");
+}
+
+function hasSourceTbs(
+  sources: ReadonlyArray<string | { type: string; tbs?: string }> | undefined,
+): boolean {
+  if (!sources) {
+    return false;
+  }
+  return sources.some(
+    source => typeof source !== "string" && source.tbs !== undefined,
+  );
+}
+
+function hasOverlappingDomains(
+  includeDomains: ReadonlyArray<string> | undefined,
+  excludeDomains: ReadonlyArray<string> | undefined,
+): boolean {
+  if (!includeDomains?.length || !excludeDomains?.length) {
+    return false;
+  }
+  const excluded = new Set(excludeDomains);
+  return includeDomains.some(domain => excluded.has(domain));
+}
+
+const searchRequestSchemaBase = z.strictObject({
+  query: z.string(),
+  limit: z.int().positive().finite().max(100).prefault(10),
+  tbs: z.string().optional(),
+  date: searchDateSchema.optional(),
+  filter: z.string().optional(),
+  sources: z
+    .array(
+      z.union([
+        z.enum(["web", "images", "news"]),
+        webSearchSourceOptions,
+        imagesSearchSourceOptions,
+        newsSearchSourceOptions,
+      ]),
+    )
+    .prefault(["web"]),
+  categories: z
+    .union([z.array(z.enum(["pdf"])), z.array(pdfCategoryOptions)])
+    .optional(),
+  includeDomains: z.array(searchDomainSchema).optional(),
+  excludeDomains: z.array(searchDomainSchema).optional(),
+  lang: z.string().prefault("en"),
+  safe: z.boolean().optional(),
+  country: z.string().optional(),
+  location: z.string().optional(),
+  origin: z.string().prefault("api"),
+  integration: integrationSchema.optional().transform(val => val || null),
+  timeout: z.int().positive().finite().prefault(60_000),
+  ignoreInvalidURLs: z.boolean().prefault(false),
+  asyncScraping: z.boolean().prefault(false),
+  scrapeOptions: baseScrapeOptions
+    .safeExtend({
+      formats: z
+        .preprocess(
+          (val: unknown) => {
+            if (!Array.isArray(val)) {
+              return val;
+            }
+            return val.map((format: unknown) => {
+              if (typeof format === "string") {
+                return { type: format };
+              }
+              return format;
+            });
+          },
+          z
+            .union([
+              markdownFormatWithOptions,
+              z.strictObject({ type: z.literal("html") }),
+              z.strictObject({ type: z.literal("rawHtml") }),
+              linksFormatWithOptions,
+              imagesFormatWithOptions,
+              z.strictObject({ type: z.literal("emails") }),
+              z.strictObject({ type: z.literal("phoneNumbers") }),
+              z.strictObject({ type: z.literal("summary") }),
+              jsonFormatWithOptions,
+              parseFormatWithOptions,
+              questionFormatWithOptions,
+              queryFormatWithOptions,
+              screenshotFormatWithOptions,
+            ])
+            .array()
+            .prefault([]),
+        )
+        .refine(x => {
+          return x.filter(f => f.type === "screenshot").length <= 1;
+        }, "You may only specify one screenshot format")
+        .refine(x => {
+          return x.filter(f => f.type === "images").length <= 1;
+        }, "You may only specify one images format")
+        .refine(x => {
+          return x.filter(f => f.type === "markdown").length <= 1;
+        }, "You may only specify one markdown format")
+        .refine(x => {
+          return x.filter(f => f.type === "parse").length <= 1;
+        }, "You may only specify one parse format"),
+    })
+    .optional(),
+});
+
+type SearchSourceEntry =
+  | z.infer<typeof webSearchSourceOptions>
+  | z.infer<typeof imagesSearchSourceOptions>
+  | (z.infer<typeof newsSearchSourceOptions> & {
+      tbs?: string;
+      lang?: string;
+      country?: string;
+      location?: string;
+    })
+  | { type: string };
+
+type SearchCategoryEntry =
+  | z.infer<typeof pdfCategoryOptions>
+  | { type: string; sites?: Array<string> };
+
+const transformSearchRequest = <
+  T extends Omit<
+    z.infer<typeof searchRequestSchemaBase>,
+    "sources" | "categories" | "scrapeOptions"
+  > & {
+    sources?: ReadonlyArray<string | SearchSourceEntry>;
+    categories?: ReadonlyArray<string | SearchCategoryEntry>;
+    scrapeOptions?: ScrapeOptionsBase;
+  },
+>(
+  x: T,
+) => {
+  // Providers read the country (gl) and the location separately and default
+  // each to the US, so fill in whichever one the caller left out. Georgia is
+  // never inferred because it is also a US state.
+  const locationCountry = x.location?.split(",").at(-1)?.trim().toLowerCase();
+  const country =
+    x.country ??
+    Object.entries(countries)
+      .find(
+        ([code, c]) =>
+          code !== "GE" && c.name.toLowerCase() === locationCountry,
+      )?.[0]
+      .toLowerCase() ??
+    (x.location ? undefined : "us");
+  const location =
+    x.location ??
+    Object.entries(countries).find(
+      ([code]) => code === x.country?.toUpperCase(),
+    )?.[1].name;
+
+  const effectiveTbs =
+    x.tbs ?? (x.date !== undefined ? formatDateRangeToTbs(x.date) : undefined);
+
+  // Transform string sources to object format and propagate effectiveTbs
+  let sources: Array<SearchSourceEntry> | undefined;
+  const rawSources: ReadonlyArray<string | SearchSourceEntry> | undefined =
+    x.sources;
+  if (rawSources) {
+    sources = rawSources.map((entry): SearchSourceEntry => {
+      if (typeof entry === "string") {
+        switch (entry) {
+          case "web":
+            return {
+              type: "web" as const,
+              tbs: effectiveTbs,
+              filter: x.filter,
+              lang: x.lang,
+              country,
+              location,
+            };
+          case "images":
+            return {
+              type: "images" as const,
+            };
+          case "news":
+            return {
+              type: "news" as const,
+              tbs: effectiveTbs,
+              lang: x.lang,
+              country,
+              location,
+            };
+          default:
+            return { type: entry };
+        }
+      }
+      if (
+        effectiveTbs !== undefined &&
+        entry.type === "web" &&
+        !("tbs" in entry && entry.tbs !== undefined)
+      ) {
+        return { ...entry, type: "web" as const, tbs: effectiveTbs };
+      }
+      if (
+        effectiveTbs !== undefined &&
+        entry.type === "news" &&
+        !("tbs" in entry && entry.tbs !== undefined)
+      ) {
+        return { ...entry, type: "news" as const, tbs: effectiveTbs };
+      }
+      return entry;
+    });
+  }
+
+  // Transform string array categories to object format
+  let categories: Array<SearchCategoryEntry> | undefined;
+  const rawCategories: ReadonlyArray<string | SearchCategoryEntry> | undefined =
+    x.categories;
+  if (rawCategories) {
+    categories = rawCategories.map((entry): SearchCategoryEntry => {
+      if (typeof entry !== "string") {
+        return entry;
+      }
+      return entry === "pdf" ? { type: "pdf" as const } : { type: entry };
+    });
+  }
+
+  const {
+    sources: _sources,
+    categories: _categories,
+    country: _country,
+    location: _location,
+    scrapeOptions: _scrapeOptions,
+    tbs: _tbs,
+    ...rest
+  } = x;
+
+  return {
+    ...rest,
+    tbs: effectiveTbs,
+    country,
+    location,
+    sources: sources ?? [
+      {
+        type: "web" as const,
+        tbs: effectiveTbs,
+        filter: x.filter,
+        lang: x.lang,
+        country,
+        location,
+      },
+    ],
+    categories,
+    scrapeOptions: extractTransform(x.scrapeOptions),
+  };
+};
+
+export const searchRequestSchema = searchRequestSchemaBase
+  .refine(
+    x => !hasOverlappingDomains(x.includeDomains, x.excludeDomains),
+    "includeDomains and excludeDomains cannot contain the same domain",
+  )
+  .refine(
+    x =>
+      !(
+        x.date !== undefined &&
+        (x.tbs !== undefined || hasSourceTbs(x.sources))
+      ),
+    "Cannot specify both date and tbs",
   )
   .refine(x => waitForRefine(x.scrapeOptions), waitForRefineOpts)
-  .transform(x => {
-    // Transform string array sources to object format
-    let sources = x.sources;
-    if (sources && Array.isArray(sources) && sources.length > 0) {
-      // Check if it's a string array by checking the first element
-      if (typeof sources[0] === "string") {
-        // It's a string array, transform to object array
-        sources = (sources as string[]).map(s => {
-          switch (s) {
-            case "web":
-              return {
-                type: "web" as const,
-                tbs: x.tbs,
-                filter: x.filter,
-                lang: x.lang,
-                country: x.country,
-                location: x.location,
-              };
-            case "images":
-              return {
-                type: "images" as const,
-                // Images don't inherit global params in the simple format
-              };
-            case "news":
-              return {
-                type: "news" as const,
-                tbs: x.tbs,
-                lang: x.lang,
-                country: x.country,
-                location: x.location,
-              };
-            default:
-              return { type: s as any };
-          }
-        });
-      }
-      // Otherwise it's already an object array, keep as is
-    }
-
-    // Transform string array categories to object format
-    let categories = x.categories;
-    if (categories && Array.isArray(categories) && categories.length > 0) {
-      // Check if it's a string array by checking the first element
-      if (typeof categories[0] === "string") {
-        // It's a string array, transform to object array
-        categories = (categories as string[]).map(c => {
-          switch (c) {
-            case "github":
-              return {
-                type: "github" as const,
-              };
-            case "research":
-              return {
-                type: "research" as const,
-              };
-            default:
-              return { type: c as any };
-          }
-        });
-      }
-      // Otherwise it's already an object array, keep as is
-    }
-
-    return {
-      ...x,
-      sources,
-      categories,
-      scrapeOptions: extractTransform(x.scrapeOptions),
-    };
-  });
+  .transform(transformSearchRequest);
 
 export type SearchRequest = z.infer<typeof searchRequestSchema>;
 export type SearchRequestInput = z.input<typeof searchRequestSchema>;
@@ -1497,25 +2175,28 @@ export type SearchResponse =
   | {
       success: true;
       warning?: string;
-      data: Document[];
-      creditsUsed: number;
+      data: Array<Document>;
+      creditsUsed?: number;
+      id: string;
     }
   | {
       success: true;
       warning?: string;
-      data: import("../../lib/entities").SearchV2Response;
-      creditsUsed: number;
+      data: SearchV2Response;
+      creditsUsed?: number;
+      id: string;
     }
   | {
       success: true;
       warning?: string;
-      data: import("../../lib/entities").SearchV2Response;
+      data: SearchV2Response;
       scrapeIds: {
-        web?: string[];
-        news?: string[];
-        images?: string[];
+        web?: Array<string>;
+        news?: Array<string>;
+        images?: Array<string>;
       };
-      creditsUsed: number;
+      creditsUsed?: number;
+      id: string;
     };
 
 export type TokenUsage = {
@@ -1526,25 +2207,648 @@ export type TokenUsage = {
   model?: string;
 };
 
-export const generateLLMsTextRequestSchema = z.object({
-  url: url.describe("The URL to generate text from"),
-  maxUrls: z
-    .number()
-    .min(1)
-    .max(5000)
-    .default(10)
-    .describe("Maximum number of URLs to process"),
-  showFullText: z
-    .boolean()
-    .default(false)
-    .describe("Whether to show the full LLMs-full.txt in the response"),
-  cache: z
-    .boolean()
-    .default(true)
-    .describe("Whether to use cached content if available"),
-  __experimental_stream: z.boolean().optional(),
+const coreScrapeFormatSchemas = {
+  markdown: markdownFormatWithOptions,
+  html: z.strictObject({ type: z.literal("html") }),
+  rawHtml: z.strictObject({ type: z.literal("rawHtml") }),
+  rawBase64: z.strictObject({ type: z.literal("rawBase64") }),
+  links: linksFormatWithOptions,
+  images: imagesFormatWithOptions,
+  emails: z.strictObject({ type: z.literal("emails") }),
+  phoneNumbers: z.strictObject({ type: z.literal("phoneNumbers") }),
+  summary: z.strictObject({ type: z.literal("summary") }),
+  json: jsonFormatWithOptions,
+  screenshot: screenshotFormatWithOptions,
+  attributes: attributesFormatWithOptions,
+  parse: parseFormatWithOptions,
+  question: questionFormatWithOptions,
+  query: queryFormatWithOptions,
+  network: networkFormatWithOptions,
+} satisfies Record<string, z.ZodType>;
+
+const coreSearchFormatSchemas = {
+  markdown: coreScrapeFormatSchemas.markdown,
+  html: coreScrapeFormatSchemas.html,
+  rawHtml: coreScrapeFormatSchemas.rawHtml,
+  links: coreScrapeFormatSchemas.links,
+  images: coreScrapeFormatSchemas.images,
+  emails: coreScrapeFormatSchemas.emails,
+  phoneNumbers: coreScrapeFormatSchemas.phoneNumbers,
+  summary: coreScrapeFormatSchemas.summary,
+  json: jsonFormatWithOptions,
+  parse: parseFormatWithOptions,
+  question: questionFormatWithOptions,
+  query: queryFormatWithOptions,
+  screenshot: screenshotFormatWithOptions,
+} satisfies Record<string, z.ZodType>;
+
+const formatTypeSchema = z.object({ type: z.string() });
+
+function hasFormatType(value: unknown, expected: string): boolean {
+  const parsed = formatTypeSchema.safeParse(value);
+  return parsed.success && parsed.data.type === expected;
+}
+
+function createFormatsUnion(
+  baseFormats: Readonly<Record<string, z.ZodType>>,
+  extraFormats: Readonly<Record<string, z.ZodType>>,
+): z.ZodType {
+  const members: Array<z.ZodType> = Object.values({
+    ...baseFormats,
+    ...extraFormats,
+  });
+  const [first, second, ...rest] = members;
+  if (!first || !second) {
+    throw new Error("Expected at least two format schemas");
+  }
+  return z.union([first, second, ...rest]);
+}
+
+function createScrapeFormatsSchema(
+  extraFormats: Readonly<Record<string, z.ZodType>>,
+) {
+  return z
+    .preprocess(
+      (val: unknown) => {
+        if (!Array.isArray(val)) {
+          return val;
+        }
+        return val.map((format: unknown) => {
+          if (typeof format === "string") {
+            return { type: format };
+          }
+          return format;
+        });
+      },
+      createFormatsUnion(coreScrapeFormatSchemas, extraFormats)
+        .array()
+        .prefault([{ type: "markdown" }]),
+    )
+    .refine(x => {
+      return x.filter(f => hasFormatType(f, "screenshot")).length <= 1;
+    }, "You may only specify one screenshot format")
+    .refine(x => {
+      return x.filter(f => hasFormatType(f, "images")).length <= 1;
+    }, "You may only specify one images format")
+    .refine(x => {
+      return x.filter(f => hasFormatType(f, "markdown")).length <= 1;
+    }, "You may only specify one markdown format")
+    .refine(x => {
+      return x.filter(f => hasFormatType(f, "parse")).length <= 1;
+    }, "You may only specify one parse format")
+    .refine(
+      x => x.filter(f => hasFormatType(f, "network")).length <= 1,
+      "You may only specify one network format",
+    )
+    .refine(
+      x =>
+        !(
+          x.some(f => hasFormatType(f, "network")) &&
+          x.some(f => hasFormatType(f, "rawBase64"))
+        ),
+      "The network format cannot be combined with rawBase64",
+    );
+}
+
+function createSearchFormatsSchema(
+  extraFormats: Readonly<Record<string, z.ZodType>>,
+) {
+  return z
+    .preprocess((val: unknown) => {
+      if (!Array.isArray(val)) {
+        return val;
+      }
+      return val.map((format: unknown) => {
+        if (typeof format === "string") {
+          return { type: format };
+        }
+        return format;
+      });
+    }, createFormatsUnion(coreSearchFormatSchemas, extraFormats).array().prefault([]))
+    .refine(x => {
+      return x.filter(f => hasFormatType(f, "screenshot")).length <= 1;
+    }, "You may only specify one screenshot format")
+    .refine(x => {
+      return x.filter(f => hasFormatType(f, "images")).length <= 1;
+    }, "You may only specify one images format")
+    .refine(x => {
+      return x.filter(f => hasFormatType(f, "markdown")).length <= 1;
+    }, "You may only specify one markdown format")
+    .refine(x => {
+      return x.filter(f => hasFormatType(f, "parse")).length <= 1;
+    }, "You may only specify one parse format");
+}
+
+interface CheckPromptInjectionCandidate {
+  checkPromptInjection?: boolean;
+  formats: ReadonlyArray<unknown>;
+}
+
+function applyBaseScrapeOptionsRefines<T extends CheckPromptInjectionCandidate>(
+  schema: z.ZodType<T>,
+): z.ZodType<T> {
+  return schema.refine(
+    options =>
+      !(
+        options.checkPromptInjection &&
+        options.formats.length > 0 &&
+        options.formats.every(f => hasFormatType(f, "rawBase64"))
+      ),
+    {
+      message:
+        "checkPromptInjection scans page markdown and cannot be used when rawBase64 is the only format.",
+      path: ["checkPromptInjection"],
+    },
+  );
+}
+
+function applyScrapeOptionsRules<T extends ScrapeOptionsBase>(
+  value: T,
+  kind: RequestKind,
+  rules: ReadonlyArray<ScrapeOptionsRule>,
+  ctx: z.RefinementCtx,
+  pathPrefix: Array<string | number> = [],
+): T | typeof z.NEVER {
+  const current: T = { ...value };
+  for (const rule of rules) {
+    const verdict = rule(current, { kind });
+    if (!verdict) {
+      continue;
+    }
+    if ("error" in verdict) {
+      if (pathPrefix.length > 0 || verdict.path?.length) {
+        ctx.addIssue({
+          code: "custom",
+          message: verdict.error,
+          path: [...pathPrefix, ...(verdict.path ?? [])],
+        });
+      } else {
+        ctx.addIssue({
+          code: "custom",
+          message: verdict.error,
+        });
+      }
+      return z.NEVER;
+    }
+    if ("set" in verdict && verdict.set) {
+      Object.assign(current, verdict.set);
+    }
+  }
+  return current;
+}
+
+function applyExtractTransformAndRules<T extends ScrapeOptionsBase>(
+  value: T,
+  kind: RequestKind,
+  rules: ReadonlyArray<ScrapeOptionsRule>,
+  ctx: z.RefinementCtx,
+  pathPrefix: Array<string | number> = [],
+): T | typeof z.NEVER {
+  const originalTimeout = value.timeout;
+  let base: T = liftCheckPromptInjection(applyScrapeOptionsDefaults(value));
+  if (base.proxy === "auto" && originalTimeout === 30_000) {
+    base = { ...base, timeout: 120_000 };
+  }
+  const ruled =
+    rules.length > 0
+      ? applyScrapeOptionsRules(base, kind, rules, ctx, pathPrefix)
+      : base;
+  if (ruled === z.NEVER) {
+    return z.NEVER;
+  }
+  let result = ruled;
+  if (
+    result.formats.some(x => hasFormatType(x, "json")) &&
+    originalTimeout === 30_000 &&
+    result.timeout === 30_000
+  ) {
+    result = { ...result, timeout: 60_000 };
+  }
+  return result;
+}
+
+// Core fields that extensions are explicitly allowed to widen.
+const extensibleCoreFields = {
+  scrapeOptions: new Set<string>(["parsers", "proxy"]),
+  search: new Set<string>(["sources", "categories"]),
+} satisfies Record<string, ReadonlySet<string>>;
+
+function assertNoCoreCollision(
+  bucket: string,
+  contributed: Readonly<Record<string, z.ZodType>>,
+  coreShape: Readonly<Record<string, z.ZodType>>,
+): void {
+  const allowed =
+    bucket === "scrapeOptions"
+      ? extensibleCoreFields.scrapeOptions
+      : bucket === "search"
+        ? extensibleCoreFields.search
+        : undefined;
+  for (const key of Object.keys(contributed)) {
+    if (Object.hasOwn(coreShape, key) && !allowed?.has(key)) {
+      throw new Error(
+        `Request "${bucket}.${key}" collides with a built-in field or format`,
+      );
+    }
+  }
+}
+
+const extendedOutputObjectSchema = z.object({});
+
+function extendStrictObject<S extends z.ZodRawShape>(
+  base: z.ZodObject<S>,
+  extraEntries: ReadonlyArray<readonly [string, z.ZodType]>,
+): z.ZodType<z.output<z.ZodObject<S>>> {
+  const baseEntries: Array<[string, z.core.$ZodType]> = Object.entries(
+    base.shape,
+  );
+  const merged = Object.fromEntries([...baseEntries, ...extraEntries]);
+  return z
+    .strictObject(merged)
+    .refine(
+      (value): value is z.output<z.ZodObject<S>> =>
+        extendedOutputObjectSchema.safeParse(value).success,
+    );
+}
+
+const defaultV2RequestSchemas: RequestSchemas = Object.freeze({
+  scrape: scrapeRequestSchema,
+  parse: parseRequestSchema,
+  crawl: crawlRequestSchema,
+  batchScrape: batchScrapeRequestSchema,
+  batchScrapeNoURLValidation: batchScrapeRequestSchemaNoURLValidation,
+  map: mapRequestSchema,
+  search: searchRequestSchema,
+  scrapeOptions,
 });
 
-export type GenerateLLMsTextRequest = z.infer<
-  typeof generateLLMsTextRequestSchema
->;
+/**
+ * Builds the v2 request and scrape-options schemas with extension-contributed
+ * fields, formats, and cross-field scrape-options rules applied.
+ */
+export function buildV2RequestSchemas(
+  contributions: ResolvedRequestContributions,
+): RequestSchemas {
+  assertNoCoreCollision(
+    "formats",
+    contributions.formats,
+    coreScrapeFormatSchemas,
+  );
+  assertNoCoreCollision(
+    "scrapeOptions",
+    contributions.scrapeOptions,
+    scrapeOptionFields.shape,
+  );
+  assertNoCoreCollision(
+    "scrapeOptions",
+    contributions.scrapeOptions,
+    scrapeRequestSchemaBase.shape,
+  );
+  assertNoCoreCollision(
+    "scrapeOptions",
+    contributions.scrapeOptions,
+    parseRequestSchemaBase.shape,
+  );
+  assertNoCoreCollision(
+    "scrapeOptions",
+    contributions.scrapeOptions,
+    batchScrapeRequestSchemaBase.shape,
+  );
+  assertNoCoreCollision(
+    "scrape",
+    contributions.scrape,
+    scrapeRequestSchemaBase.shape,
+  );
+  assertNoCoreCollision(
+    "parse",
+    contributions.parse,
+    parseRequestSchemaBase.shape,
+  );
+  assertNoCoreCollision(
+    "crawl",
+    contributions.crawl,
+    crawlRequestSchemaBase.shape,
+  );
+  assertNoCoreCollision(
+    "batchScrape",
+    contributions.batchScrape,
+    batchScrapeRequestSchemaBase.shape,
+  );
+  assertNoCoreCollision("map", contributions.map, mapRequestSchemaBase.shape);
+  assertNoCoreCollision(
+    "search",
+    contributions.search,
+    searchRequestSchemaBase.shape,
+  );
+
+  const hasScrapeOptionsFields =
+    Object.keys(contributions.scrapeOptions).length > 0;
+  const hasScrapeFields = Object.keys(contributions.scrape).length > 0;
+  const hasParseFields = Object.keys(contributions.parse).length > 0;
+  const hasCrawlFields = Object.keys(contributions.crawl).length > 0;
+  const hasBatchScrapeFields =
+    Object.keys(contributions.batchScrape).length > 0;
+  const hasMapFields = Object.keys(contributions.map).length > 0;
+  const hasSearchFields = Object.keys(contributions.search).length > 0;
+  const hasFormats = Object.keys(contributions.formats).length > 0;
+  const hasRules = contributions.rules.length > 0;
+
+  if (
+    !hasScrapeOptionsFields &&
+    !hasScrapeFields &&
+    !hasParseFields &&
+    !hasCrawlFields &&
+    !hasBatchScrapeFields &&
+    !hasMapFields &&
+    !hasSearchFields &&
+    !hasFormats &&
+    !hasRules
+  ) {
+    return defaultV2RequestSchemas;
+  }
+
+  const extraScrapeOptionEntries: Array<[string, z.ZodType]> = Object.entries(
+    contributions.scrapeOptions,
+  );
+  if (hasFormats) {
+    extraScrapeOptionEntries.push([
+      "formats",
+      createScrapeFormatsSchema(contributions.formats),
+    ]);
+  }
+
+  const baseScrapeOpts: z.ZodType<ScrapeOptionsBase> =
+    hasFormats || hasScrapeOptionsFields
+      ? applyBaseScrapeOptionsRefines(
+          extendStrictObject(scrapeOptionFields, extraScrapeOptionEntries),
+        )
+      : baseScrapeOptions;
+
+  const scrape: z.ZodType<ScrapeRequest> =
+    hasFormats || hasScrapeOptionsFields || hasScrapeFields || hasRules
+      ? applyBaseScrapeOptionsRefines(
+          extendStrictObject(scrapeRequestSchemaBase, [
+            ...extraScrapeOptionEntries,
+            ...Object.entries(contributions.scrape),
+          ]),
+        )
+          .refine(x => waitForRefine(x), waitForRefineOpts)
+          .transform((x, ctx) =>
+            applyExtractTransformAndRules(
+              x,
+              "scrape",
+              contributions.rules,
+              ctx,
+            ),
+          )
+      : scrapeRequestSchema;
+
+  const parse: z.ZodType<ParseRequest> =
+    hasFormats || hasScrapeOptionsFields || hasParseFields || hasRules
+      ? applyBaseScrapeOptionsRefines(
+          extendStrictObject(parseRequestSchemaBase, [
+            ...extraScrapeOptionEntries,
+            ...Object.entries(contributions.parse),
+          ]),
+        )
+          .refine(
+            x => !x.formats.some(format => hasFormatType(format, "rawBase64")),
+            "The rawBase64 format is not supported for parse uploads",
+          )
+          .refine(
+            x => !x.formats.some(format => hasFormatType(format, "network")),
+            "The network format is not supported for parse uploads",
+          )
+          .refine(x => waitForRefine(x), waitForRefineOpts)
+          .transform((x, ctx) => {
+            const { file, ...scrapeLike } = x;
+            const ruled = applyExtractTransformAndRules(
+              scrapeLike,
+              "parse",
+              contributions.rules,
+              ctx,
+            );
+            if (ruled === z.NEVER) {
+              return z.NEVER;
+            }
+            return { ...ruled, file };
+          })
+      : parseRequestSchema;
+
+  const crawl: z.ZodType<CrawlRequest> =
+    hasFormats || hasScrapeOptionsFields || hasCrawlFields || hasRules
+      ? extendStrictObject(crawlRequestSchemaBase, [
+          [
+            "scrapeOptions",
+            baseScrapeOpts.prefault(() => baseScrapeOpts.parse({})),
+          ],
+          ...Object.entries(contributions.crawl),
+        ])
+          .superRefine((x, ctx) => {
+            addPathRegexIssues(x, ctx);
+          })
+          .refine(x => waitForRefine(x.scrapeOptions), waitForRefineOpts)
+          .transform((x, ctx) => {
+            const scrapeOptionsValue =
+              x.scrapeOptions ?? baseScrapeOpts.parse({});
+            const ruled = applyExtractTransformAndRules(
+              scrapeOptionsValue,
+              "crawl",
+              contributions.rules,
+              ctx,
+              ["scrapeOptions"],
+            );
+            if (ruled === z.NEVER) {
+              return z.NEVER;
+            }
+            return {
+              ...x,
+              url: x.url,
+              scrapeOptions: ruled,
+            };
+          })
+      : crawlRequestSchema;
+
+  const map: z.ZodType<MapRequest> = hasMapFields
+    ? extendStrictObject(
+        mapRequestSchemaBase,
+        Object.entries(contributions.map),
+      ).superRefine((x, ctx) => {
+        addPathRegexIssues(x, ctx);
+      })
+    : mapRequestSchema;
+
+  const searchScrapeOpts: z.ZodType<ScrapeOptionsBase> | undefined =
+    hasFormats || hasScrapeOptionsFields
+      ? applyBaseScrapeOptionsRefines(
+          extendStrictObject(scrapeOptionFields, [
+            ...extraScrapeOptionEntries,
+            ["formats", createSearchFormatsSchema(contributions.formats)],
+          ]),
+        )
+      : undefined;
+
+  const extraSearchEntries: Array<[string, z.ZodType]> = Object.entries(
+    contributions.search,
+  );
+  if (searchScrapeOpts) {
+    extraSearchEntries.push(["scrapeOptions", searchScrapeOpts.optional()]);
+  }
+
+  const search: z.ZodType<SearchRequest> =
+    hasFormats || hasScrapeOptionsFields || hasSearchFields || hasRules
+      ? extendStrictObject(searchRequestSchemaBase, extraSearchEntries)
+          .refine(
+            x => !hasOverlappingDomains(x.includeDomains, x.excludeDomains),
+            "includeDomains and excludeDomains cannot contain the same domain",
+          )
+          .refine(
+            x =>
+              !(
+                x.date !== undefined &&
+                (x.tbs !== undefined || hasSourceTbs(x.sources))
+              ),
+            "Cannot specify both date and tbs",
+          )
+          .refine(x => waitForRefine(x.scrapeOptions), waitForRefineOpts)
+          .transform((x, ctx) => {
+            const rawScrapeOptions = x.scrapeOptions;
+            const transformed = transformSearchRequest({
+              ...x,
+              scrapeOptions: undefined,
+            });
+            if (rawScrapeOptions === undefined) {
+              return transformed;
+            }
+            const ruled = applyExtractTransformAndRules(
+              rawScrapeOptions,
+              "search",
+              contributions.rules,
+              ctx,
+              ["scrapeOptions"],
+            );
+            if (ruled === z.NEVER) {
+              return z.NEVER;
+            }
+            return {
+              ...transformed,
+              scrapeOptions: ruled,
+            };
+          })
+      : searchRequestSchema;
+
+  const buildBatchScrapeSchema = (
+    baseSchema:
+      | typeof batchScrapeRequestSchemaBase
+      | typeof batchScrapeRequestSchemaNoURLValidationBase,
+  ): z.ZodType<BatchScrapeRequest> =>
+    applyBaseScrapeOptionsRefines(
+      extendStrictObject(baseSchema, [
+        ...extraScrapeOptionEntries,
+        ...Object.entries(contributions.batchScrape),
+      ]),
+    )
+      .refine(x => waitForRefine(x), waitForRefineOpts)
+      .transform((x, ctx) =>
+        applyExtractTransformAndRules(
+          x,
+          "batchScrape",
+          contributions.rules,
+          ctx,
+        ),
+      );
+
+  const hasBatchScrapeChanges =
+    hasFormats || hasScrapeOptionsFields || hasBatchScrapeFields || hasRules;
+
+  const batchScrape = hasBatchScrapeChanges
+    ? buildBatchScrapeSchema(batchScrapeRequestSchemaBase)
+    : batchScrapeRequestSchema;
+
+  const batchScrapeNoURLValidation = hasBatchScrapeChanges
+    ? buildBatchScrapeSchema(batchScrapeRequestSchemaNoURLValidationBase)
+    : batchScrapeRequestSchemaNoURLValidation;
+
+  const compiledScrapeOptions: z.ZodType<ScrapeOptions> =
+    hasFormats || hasScrapeOptionsFields || hasRules
+      ? baseScrapeOpts
+          .refine(
+            obj => {
+              if (!obj.actions) {
+                return true;
+              }
+              return (
+                calculateTotalWaitTime(obj.actions, obj.waitFor) <=
+                ACTIONS_MAX_WAIT_TIME * 1000
+              );
+            },
+            {
+              message: `Total wait time (waitFor + wait actions) cannot exceed ${ACTIONS_MAX_WAIT_TIME} seconds`,
+            },
+          )
+          .refine(x => waitForRefine(x), waitForRefineOpts)
+          .transform((x, ctx) =>
+            applyExtractTransformAndRules(
+              x,
+              "scrape",
+              contributions.rules,
+              ctx,
+            ),
+          )
+      : scrapeOptions;
+
+  if (
+    Object.hasOwn(contributions.scrapeOptions, "maxAge") ||
+    Object.hasOwn(scrapeOptionFields.shape, "maxAge")
+  ) {
+    maxAgeScrapeOptionsSchemas.add(compiledScrapeOptions);
+  }
+
+  return {
+    scrape,
+    parse,
+    crawl,
+    batchScrape,
+    batchScrapeNoURLValidation,
+    map,
+    search,
+    scrapeOptions: compiledScrapeOptions,
+  };
+}
+
+const maxAgeScrapeOptionsSchemas = new WeakSet<z.ZodType>();
+
+/**
+ * Returns whether the given compiled scrapeOptions schema accepts maxAge.
+ */
+export function scrapeOptionsAcceptsMaxAge(
+  schema: z.ZodType = getV2RequestSchemas().scrapeOptions,
+): boolean {
+  return maxAgeScrapeOptionsSchemas.has(schema);
+}
+
+registerDefaultRequestSchemaBuilder(buildV2RequestSchemas);
+
+/**
+ * Returns the installed service's compiled v2 request schemas, falling back to
+ * the built-in static schemas when no service is installed.
+ */
+export function getV2RequestSchemas(): RequestSchemas {
+  return installedService()?.schemas ?? defaultV2RequestSchemas;
+}
+
+const ignoreInvalidURLsSchema = z.object({
+  ignoreInvalidURLs: z.literal(true).optional(),
+});
+
+/**
+ * Parses a v2 batch scrape request body through the active service schemas,
+ * skipping upfront URL validation unless `ignoreInvalidURLs` is false.
+ */
+export function parseBatchScrapeRequest(body: unknown): BatchScrapeRequest {
+  const schemas = getV2RequestSchemas();
+  if (ignoreInvalidURLsSchema.safeParse(body).success) {
+    return schemas.batchScrapeNoURLValidation.parse(body);
+  }
+  return schemas.batchScrape.parse(body);
+}

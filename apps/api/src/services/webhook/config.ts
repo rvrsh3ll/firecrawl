@@ -1,21 +1,27 @@
-import { logger as _logger } from "../../lib/logger";
-import { supabase_rr_service } from "../supabase";
-import { WebhookConfig } from "./types";
+import { config } from "../../config";
+import { service } from "../../service";
+import type { WebhookConfig } from "./types";
 
 export async function getWebhookConfig(
   teamId: string,
   jobId: string,
   webhook?: WebhookConfig,
+  zeroDataRetention = false,
 ): Promise<{ config: WebhookConfig; secret?: string } | null> {
   // priority:
   // - webhook
   // - self-hosted environment variable
-  // - db webhook (if enabled)
   if (webhook) {
-    return { config: webhook, secret: await getHmacSecret(teamId) };
+    return {
+      config: webhook,
+      secret: await service.modules.webhooks.signingSecret({
+        teamId,
+        zeroDataRetention,
+      }),
+    };
   }
 
-  const selfHostedUrl = process.env.SELF_HOSTED_WEBHOOK_URL?.replace(
+  const selfHostedUrl = config.SELF_HOSTED_WEBHOOK_URL?.replace(
     "{{JOB_ID}}",
     jobId,
   );
@@ -27,52 +33,12 @@ export async function getWebhookConfig(
         metadata: {},
         events: ["completed", "failed", "page", "started"],
       },
-      secret: process.env.SELF_HOSTED_WEBHOOK_HMAC_SECRET,
+      secret: await service.modules.webhooks.signingSecret({
+        teamId,
+        zeroDataRetention,
+      }),
     };
   }
 
-  if (process.env.USE_DB_AUTHENTICATION === "true") {
-    const dbConfig = await fetchWebhookFromDb(teamId);
-    if (dbConfig) {
-      return { config: dbConfig, secret: await getHmacSecret(teamId) };
-    }
-  }
-
   return null;
-}
-
-async function fetchWebhookFromDb(
-  teamId: string,
-): Promise<WebhookConfig | null> {
-  try {
-    const { data, error } = await supabase_rr_service
-      .from("webhooks")
-      .select("url, headers, metadata, events")
-      .eq("team_id", teamId)
-      .limit(1)
-      .single();
-
-    return error || !data ? null : data;
-  } catch {
-    return null;
-  }
-}
-
-async function getHmacSecret(teamId: string): Promise<string | undefined> {
-  if (process.env.USE_DB_AUTHENTICATION !== "true") {
-    return process.env.SELF_HOSTED_WEBHOOK_HMAC_SECRET;
-  }
-
-  try {
-    const { data, error } = await supabase_rr_service
-      .from("teams")
-      .select("hmac_secret")
-      .eq("id", teamId)
-      .limit(1)
-      .single();
-
-    return error ? undefined : data?.hmac_secret;
-  } catch {
-    return undefined;
-  }
 }

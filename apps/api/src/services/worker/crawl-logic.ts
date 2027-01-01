@@ -1,332 +1,395 @@
+import { z } from "zod";
 import { logger as _logger } from "../../lib/logger";
-import { Job } from "bullmq";
 import {
-  addCrawlJobs,
   finishCrawl,
+  getCrawl,
   getCrawlJobs,
   getDoneJobsOrderedLength,
-  lockURLsIndividually,
-  StoredCrawl,
-  unPreFinishCrawl,
+  isCrawlFinishMarked,
 } from "../../lib/crawl-redis";
-import { redisEvictConnection } from "../redis";
-import { getCrawl } from "../../lib/crawl-redis";
-import { finishCrawlPre } from "../../lib/crawl-redis";
-import { getACUCTeam } from "../../controllers/auth";
-import { crawlToCrawler } from "../../lib/crawl-redis";
-import { supabase_service } from "../supabase";
-import { v4 as uuidv4 } from "uuid";
-import { addScrapeJobs } from "../queue-jobs";
-import { getJobs } from "../../controllers/v1/crawl-status";
-import { logJob } from "../logging/log_job";
-import { createWebhookSender, WebhookEvent } from "../webhook";
-import { hasFormatOfType } from "../../lib/format-utils";
+import type { StoredCrawl } from "../../lib/crawl-redis";
+import { recordCrawlStateMissing } from "../../lib/crawl-state-metrics";
+import { getJobs } from "../../controllers/v2/crawl-status";
+import type {
+  DocumentMetadata,
+  ScrapeOptions,
+} from "../../controllers/v2/types";
+import { createWebhookSender, WebhookEvent } from "../webhook/index";
+import type { NuQJob } from "./nuq";
+import { crawlContext, jobContext } from "../../lib/request-context";
+import { safeParseLogged, zCatchLogged } from "../../lib/zod-log";
+import type { RequestContext } from "../../service/request-context";
+import type { CrawlFinished } from "../../service/hooks";
+import { installedService } from "../../service/service";
+import { service } from "../../service";
+import type { JobCrawlerOptions, ScrapeJobData } from "../../types";
 
-export async function finishCrawlIfNeeded(
-  job: Job & { id: string },
-  sc: StoredCrawl,
-) {
+type FinishCrawlJob = Pick<
+  NuQJob<ScrapeJobData | null>,
+  "id" | "groupId" | "data"
+>;
+
+type V0CrawlDoc = {
+  content: string;
+  markdown?: string;
+  metadata: Partial<DocumentMetadata>;
+  source: string;
+  creditsUsed: number;
+};
+
+const defaultStoredScrapeOptions: Omit<ScrapeOptions, "timeout"> = {
+  formats: [{ type: "markdown" }],
+  onlyMainContent: true,
+  onlyCleanContent: false,
+  waitFor: 0,
+  mobile: false,
+  removeBase64Images: true,
+  fastMode: false,
+  blockAds: true,
+  proxy: "auto",
+  checkPromptInjection: false,
+};
+
+const jobCrawlerOptionsShapeSchema = z.looseObject({
+  limit: z.number().nullish(),
+  maxDiscoveryDepth: z.number().nullish(),
+  currentDiscoveryDepth: z.number().nullish(),
+});
+
+const jobCrawlerOptionsSchema = z.custom<JobCrawlerOptions>(
+  value =>
+    safeParseLogged(
+      jobCrawlerOptionsShapeSchema,
+      value,
+      "crawl-logic.crawlerOptions",
+    ).success,
+);
+
+const v0DocumentMetadataShapeSchema = z.looseObject({});
+
+const v0DocumentMetadataSchema = z.custom<Partial<DocumentMetadata>>(
+  value =>
+    safeParseLogged(
+      v0DocumentMetadataShapeSchema,
+      value,
+      "crawl-logic.v0DocumentMetadata",
+    ).success,
+);
+
+const stringSchema = z.string();
+const numberSchema = z.number();
+
+function softV0String(field: string) {
+  return zCatchLogged(
+    z
+      .string()
+      .nullable()
+      .transform(value => value ?? undefined)
+      .optional(),
+    undefined,
+    `crawl-logic.v0CrawlDoc.${field}`,
+  );
+}
+
+const v0CrawlDocRawSchema = z.object({
+  content: softV0String("content"),
+  rawHtml: softV0String("rawHtml"),
+  markdown: softV0String("markdown"),
+  url: softV0String("url"),
+  metadata: z.unknown().optional(),
+});
+
+function extractV0CrawlDoc(returnvalue: unknown): V0CrawlDoc | null {
+  const raw: unknown = Array.isArray(returnvalue)
+    ? returnvalue[0]
+    : returnvalue;
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  const parsed = safeParseLogged(
+    v0CrawlDocRawSchema,
+    raw,
+    "crawl-logic.v0CrawlDoc",
+  );
+  if (!parsed.success) {
+    return null;
+  }
+  const rawMetadata = parsed.data.metadata;
+  const metadataParsed =
+    rawMetadata !== null && rawMetadata !== undefined
+      ? v0DocumentMetadataSchema.safeParse(rawMetadata)
+      : undefined;
+  const metadata: Partial<DocumentMetadata> = metadataParsed?.success
+    ? metadataParsed.data
+    : {};
+  const sourceURLParsed =
+    metadata.sourceURL !== null && metadata.sourceURL !== undefined
+      ? safeParseLogged(
+          stringSchema,
+          metadata.sourceURL,
+          "crawl-logic.v0DocumentMetadata.sourceURL",
+        )
+      : undefined;
+  const creditsUsedParsed =
+    metadata.creditsUsed !== null && metadata.creditsUsed !== undefined
+      ? safeParseLogged(
+          numberSchema,
+          metadata.creditsUsed,
+          "crawl-logic.v0DocumentMetadata.creditsUsed",
+        )
+      : undefined;
+  const markdown = parsed.data.markdown;
+  const content = parsed.data.content ?? parsed.data.rawHtml ?? markdown ?? "";
+  const source = sourceURLParsed?.success
+    ? sourceURLParsed.data
+    : (parsed.data.url ?? "");
+  const creditsUsed = creditsUsedParsed?.success ? creditsUsedParsed.data : 0;
+  return { content, markdown, metadata, source, creditsUsed };
+}
+
+export async function finishCrawlSuper(job: FinishCrawlJob) {
+  const crawlId = job.groupId;
+
+  if (!crawlId) {
+    return;
+  }
+
+  let sc = await getCrawl(crawlId);
+  if (!sc) {
+    if (await isCrawlFinishMarked(crawlId)) {
+      _logger.info("Crawl already finished, skipping duplicate finish", {
+        crawlId,
+        jobId: job.id,
+      });
+      return;
+    }
+    sc = storedCrawlFromJob(crawlId, job);
+  }
+
   const logger = _logger.child({
     module: "queue-worker",
-    method: "finishCrawlIfNeeded",
+    method: "finishCrawl",
     jobId: job.id,
     scrapeId: job.id,
-    crawlId: job.data.crawl_id,
+    crawlId,
     zeroDataRetention: sc.internalOptions.zeroDataRetention,
   });
 
-  if (await finishCrawlPre(job.data.crawl_id, logger)) {
-    logger.info("Crawl is pre-finished, checking if we need to add more jobs");
-    if (
-      job.data.crawlerOptions &&
-      !(await redisEvictConnection.exists(
-        "crawl:" + job.data.crawl_id + ":invisible_urls",
-      ))
-    ) {
-      await redisEvictConnection.set(
-        "crawl:" + job.data.crawl_id + ":invisible_urls",
-        "done",
-        "EX",
-        60 * 60 * 24,
-      );
+  // On the FDB backend a completed member's input data is shed for ZDR crawls,
+  // so `job.data` can be null here. Prefer the member's job data when present,
+  // otherwise recover the crawl-scoped context persisted on the stored crawl.
+  const data = job.data;
+  const isV1 = data ? !!data.v1 : (sc.v1 ?? true);
+  const teamId = data?.team_id ?? sc.team_id;
+  const requestId = data?.requestId ?? sc.requestId ?? crawlId;
+  const baseCtx = crawlContext(sc);
+  const zeroDataRetention =
+    baseCtx.zeroDataRetention ||
+    (data ? jobContext(data).zeroDataRetention : false);
+  const ctx: RequestContext =
+    zeroDataRetention && !baseCtx.zeroDataRetention
+      ? { ...baseCtx, zeroDataRetention: true }
+      : baseCtx;
+  const webhook = data?.webhook ?? sc.webhook;
+  const monitoring = data?.monitoring;
+  const parsedCrawlerOptions =
+    sc.crawlerOptions !== null && sc.crawlerOptions !== undefined
+      ? jobCrawlerOptionsSchema.safeParse(sc.crawlerOptions)
+      : undefined;
+  const crawlerOptions = parsedCrawlerOptions?.success
+    ? parsedCrawlerOptions.data
+    : null;
 
-      const sc = (await getCrawl(job.data.crawl_id))!;
+  logger.info("Finishing crawl");
+  await finishCrawl(crawlId, logger);
 
-      const visitedUrls = new Set(
-        await redisEvictConnection.smembers(
-          "crawl:" + job.data.crawl_id + ":visited_unique",
-        ),
-      );
+  if (!isV1) {
+    const jobIDs = await getCrawlJobs(crawlId);
 
-      logger.info("Visited URLs", {
-        visitedUrls: visitedUrls.size,
-      });
+    const jobs = (await getJobs(jobIDs)).sort(
+      (a, b) => a.timestamp - b.timestamp,
+    );
 
-      let lastUrls: string[] = [];
-      const useDbAuthentication = process.env.USE_DB_AUTHENTICATION === "true";
-      if (
-        useDbAuthentication &&
-        hasFormatOfType(sc.scrapeOptions.formats, "changeTracking")
-      ) {
-        lastUrls = (
-          (
-            await supabase_service.rpc("diff_get_last_crawl_urls", {
-              i_team_id: job.data.team_id,
-              i_url: sc.originUrl!,
-            })
-          ).data ?? []
-        ).map(x => x.url);
+    const fullDocs = jobs
+      .map(x => extractV0CrawlDoc(x.returnvalue))
+      .filter((x): x is V0CrawlDoc => x !== null);
+
+    const totalCredits = fullDocs.reduce(
+      (acc, doc) => acc + doc.creditsUsed,
+      0,
+    );
+
+    const hooks = installedService()?.hooks;
+    if (hooks?.has("crawl.finished")) {
+      const event: CrawlFinished = {
+        id: crawlId,
+        kind: sc.crawlerOptions !== null ? "crawl" : "batchScrape",
+        ctx,
+        completed: fullDocs.length,
+        cancelled: sc.cancelled ?? false,
+        requestId,
+        origin: sc.origin ?? data?.origin,
+        originUrl: sc.originUrl,
+        crawlerOptions,
+        charged: totalCredits,
+        isV1: false,
+      };
+      if (monitoring) {
+        event.metadata = { monitoring };
       }
+      await hooks.run("crawl.finished", event);
+    }
 
-      const lastUrlsSet = new Set(lastUrls);
-
-      logger.info("Last URLs", {
-        lastUrls: lastUrlsSet.size,
+    // v0 web hooks, call when done with all the data
+    if (!isV1) {
+      const sender = await createWebhookSender({
+        teamId,
+        jobId: crawlId,
+        webhook,
+        v0: true,
+        zeroDataRetention,
       });
-
-      const crawler = crawlToCrawler(
-        job.data.crawl_id,
-        sc,
-        (await getACUCTeam(job.data.team_id))?.flags ?? null,
-        sc.originUrl!,
-        job.data.crawlerOptions,
-      );
-
-      const univistedUrls = await crawler.filterLinks(
-        Array.from(lastUrlsSet).filter(x => !visitedUrls.has(x)),
-        Infinity,
-        sc.crawlerOptions.maxDepth ?? 10,
-      );
-
-      const addableJobCount =
-        sc.crawlerOptions.limit === undefined
-          ? Infinity
-          : sc.crawlerOptions.limit -
-            (await getDoneJobsOrderedLength(job.data.crawl_id));
-
-      if (univistedUrls.links.length !== 0 && addableJobCount > 0) {
-        logger.info("Adding jobs", {
-          univistedUrls: univistedUrls.links.length,
-          addableJobCount,
-        });
-
-        const jobs = univistedUrls.links.slice(0, addableJobCount).map(url => {
-          const uuid = uuidv4();
-          return {
-            name: uuid,
-            data: {
-              url,
-              mode: "single_urls" as const,
-              team_id: job.data.team_id,
-              crawlerOptions: {
-                ...job.data.crawlerOptions,
-                urlInvisibleInCurrentCrawl: true,
-              },
-              scrapeOptions: job.data.scrapeOptions,
-              internalOptions: sc.internalOptions,
-              origin: job.data.origin,
-              integration: job.data.integration,
-              crawl_id: job.data.crawl_id,
-              sitemapped: true,
-              webhook: job.data.webhook,
-              v1: job.data.v1,
-              zeroDataRetention: job.data.zeroDataRetention,
-              apiKeyId: job.data.apiKeyId,
-            },
-            opts: {
-              jobId: uuid,
-              priority: 20,
-            },
-          };
-        });
-
-        const lockedIds = await lockURLsIndividually(
-          job.data.crawl_id,
-          sc,
-          jobs.map(x => ({ id: x.opts.jobId, url: x.data.url })),
-        );
-        const lockedJobs = jobs.filter(x =>
-          lockedIds.find(y => y.id === x.opts.jobId),
-        );
-        await addCrawlJobs(
-          job.data.crawl_id,
-          lockedJobs.map(x => x.opts.jobId),
-          logger,
-        );
-        await addScrapeJobs(lockedJobs);
-
-        if (lockedJobs.length > 0) {
-          logger.info("Added jobs, not going for the full finish", {
-            lockedJobs: lockedJobs.length,
+      if (sender) {
+        const documents = fullDocs.map(doc => ({
+          content: {
+            content: doc.content,
+            markdown: doc.markdown,
+            metadata: doc.metadata,
+          },
+          source: doc.source,
+        }));
+        if (sc.crawlerOptions !== null) {
+          void sender.send(WebhookEvent.CRAWL_COMPLETED, {
+            success: true,
+            data: documents,
           });
-
-          await unPreFinishCrawl(job.data.crawl_id);
-          return;
         } else {
-          logger.info(
-            "No jobs added (all discovered URLs were locked), finishing crawl",
-          );
+          void sender.send(WebhookEvent.BATCH_SCRAPE_COMPLETED, {
+            success: true,
+            data: documents,
+          });
+        }
+      }
+    }
+  } else {
+    const num_docs = await getDoneJobsOrderedLength(crawlId);
+
+    const FINALIZE_USAGE_RETRY_ATTEMPTS = 3;
+    const FINALIZE_USAGE_RETRY_MS = 500;
+    let credits_billed: number | null = null;
+
+    for (let attempt = 1; attempt <= FINALIZE_USAGE_RETRY_ATTEMPTS; attempt++) {
+      try {
+        credits_billed = await service.modules.jobStore.usage(requestId, {
+          finalize: true,
+        });
+        break;
+      } catch (error: unknown) {
+        logger.warn("Job store usage read failed", {
+          error,
+          requestId,
+          attempt,
+        });
+        if (attempt < FINALIZE_USAGE_RETRY_ATTEMPTS) {
+          await new Promise<void>(resolve => {
+            setTimeout(resolve, FINALIZE_USAGE_RETRY_MS);
+          });
+        } else {
+          logger.error("Failed to read crawl usage after retries", {
+            error,
+            requestId,
+            attempts: FINALIZE_USAGE_RETRY_ATTEMPTS,
+          });
         }
       }
     }
 
-    logger.info("Finishing crawl");
-    await finishCrawl(job.data.crawl_id, logger);
-
-    if (!job.data.v1) {
-      const jobIDs = await getCrawlJobs(job.data.crawl_id);
-
-      const jobs = (await getJobs(jobIDs)).sort(
-        (a, b) => a.timestamp - b.timestamp,
-      );
-      // const jobStatuses = await Promise.all(jobs.map((x) => x.getState()));
-      const jobStatus = sc.cancelled // || jobStatuses.some((x) => x === "failed")
-        ? "failed"
-        : "completed";
-
-      const fullDocs = jobs
-        .map(x =>
-          x.returnvalue
-            ? Array.isArray(x.returnvalue)
-              ? x.returnvalue[0]
-              : x.returnvalue
-            : null,
-        )
-        .filter(x => x !== null);
-
-      await logJob(
-        {
-          job_id: job.data.crawl_id,
-          success: jobStatus === "completed",
-          message: sc.cancelled ? "Cancelled" : undefined,
-          num_docs: fullDocs.length,
-          docs: [],
-          time_taken: (Date.now() - sc.createdAt) / 1000,
-          team_id: job.data.team_id,
-          mode: job.data.crawlerOptions !== null ? "crawl" : "batch_scrape",
-          url: sc.originUrl!,
-          scrapeOptions: sc.scrapeOptions,
-          crawlerOptions: sc.crawlerOptions,
-          origin: job.data.origin,
-          integration: job.data.integration,
-          zeroDataRetention: job.data.zeroDataRetention,
-        },
-        false,
-        job.data.internalOptions?.bypassBilling ?? false,
-      );
-
-      const data = {
-        success: jobStatus !== "failed",
-        result: {
-          links: fullDocs.map(doc => {
-            return {
-              content: doc,
-              source: doc?.metadata?.sourceURL ?? doc?.url ?? "",
-            };
-          }),
-        },
-        project_id: job.data.project_id,
-        docs: fullDocs,
+    const hooks = installedService()?.hooks;
+    if (hooks?.has("crawl.finished")) {
+      const event: CrawlFinished = {
+        id: crawlId,
+        kind: sc.crawlerOptions !== null ? "crawl" : "batchScrape",
+        ctx,
+        completed: num_docs,
+        cancelled: sc.cancelled ?? false,
+        requestId,
+        origin: sc.origin ?? data?.origin,
+        originUrl: sc.originUrl,
+        crawlerOptions,
+        charged: credits_billed,
+        isV1: true,
       };
-
-      // v0 web hooks, call when done with all the data
-      if (!job.data.v1) {
-        const sender = await createWebhookSender({
-          teamId: job.data.team_id,
-          jobId: job.data.crawl_id,
-          webhook: job.data.webhook,
-          v0: true,
-        });
-        if (sender) {
-          const documents = fullDocs.map((doc: any) => ({
-            content: {
-              content: doc?.content ?? doc?.rawHtml ?? doc?.markdown ?? "",
-              markdown: doc?.markdown,
-              metadata: doc?.metadata ?? {},
-            },
-            source: doc?.metadata?.sourceURL ?? doc?.url ?? "",
-          }));
-          if (job.data.crawlerOptions !== null) {
-            sender.send(WebhookEvent.CRAWL_COMPLETED, {
-              success: true,
-              data: documents,
-            });
-          } else {
-            sender.send(WebhookEvent.BATCH_SCRAPE_COMPLETED, {
-              success: true,
-              data: documents,
-            });
-          }
-        }
+      if (monitoring) {
+        event.metadata = { monitoring };
       }
-    } else {
-      const num_docs = await getDoneJobsOrderedLength(job.data.crawl_id);
-      const jobStatus = sc.cancelled ? "failed" : "completed";
+      await hooks.run("crawl.finished", event);
+    }
 
-      let credits_billed = null;
-
-      if (process.env.USE_DB_AUTHENTICATION === "true") {
-        const creditsRpc = await supabase_service.rpc(
-          "credits_billed_by_crawl_id_1",
-          {
-            i_crawl_id: job.data.crawl_id,
-          },
-        );
-
-        credits_billed = creditsRpc.data?.[0]?.credits_billed ?? null;
-
-        if (credits_billed === null) {
-          logger.warn("Credits billed is null", {
-            error: creditsRpc.error,
+    // v1 web hooks, call when done with no data, but with event completed
+    if (isV1 && webhook) {
+      const sender = await createWebhookSender({
+        teamId,
+        jobId: crawlId,
+        webhook,
+        v0: false,
+        zeroDataRetention,
+      });
+      if (sender) {
+        if (sc.crawlerOptions !== null) {
+          void sender.send(WebhookEvent.CRAWL_COMPLETED, {
+            success: true,
+            data: [],
           });
-        }
-      }
-
-      await logJob(
-        {
-          job_id: job.data.crawl_id,
-          success: jobStatus === "completed",
-          message: sc.cancelled ? "Cancelled" : undefined,
-          num_docs,
-          docs: [],
-          time_taken: (Date.now() - sc.createdAt) / 1000,
-          team_id: job.data.team_id,
-          scrapeOptions: sc.scrapeOptions,
-          mode: job.data.crawlerOptions !== null ? "crawl" : "batch_scrape",
-          url:
-            sc?.originUrl ??
-            (job.data.crawlerOptions === null ? "Batch Scrape" : "Unknown"),
-          crawlerOptions: sc.crawlerOptions,
-          origin: job.data.origin,
-          integration: job.data.integration,
-          credits_billed,
-          zeroDataRetention: job.data.zeroDataRetention,
-        },
-        true,
-        job.data.internalOptions?.bypassBilling ?? false,
-      );
-
-      // v1 web hooks, call when done with no data, but with event completed
-      if (job.data.v1 && job.data.webhook) {
-        const sender = await createWebhookSender({
-          teamId: job.data.team_id,
-          jobId: job.data.crawl_id,
-          webhook: job.data.webhook,
-        });
-        if (sender) {
-          if (job.data.crawlerOptions !== null) {
-            sender.send(WebhookEvent.CRAWL_COMPLETED, {
-              success: true,
-              data: [],
-            });
-          } else {
-            sender.send(WebhookEvent.BATCH_SCRAPE_COMPLETED, {
-              success: true,
-              data: [],
-            });
-          }
+        } else {
+          void sender.send(WebhookEvent.BATCH_SCRAPE_COMPLETED, {
+            success: true,
+            data: [],
+          });
         }
       }
     }
   }
+}
+
+/**
+ * Rebuilds what the finish path needs from a member job when the stored crawl
+ * is gone, so the crawl still finishes and sends its webhook. Lossy: member
+ * data has no cancel flag or origin URL. Throws when the member job's data was
+ * shed too, which fails the finish job visibly.
+ */
+function storedCrawlFromJob(crawlId: string, job: FinishCrawlJob): StoredCrawl {
+  const data = job.data;
+  recordCrawlStateMissing("finalizer", crawlId, _logger, {
+    module: "queue-worker",
+    method: "finishCrawl",
+    jobId: job.id,
+    recoverable: !!data,
+  });
+  if (!data) {
+    throw new Error(
+      "Stored crawl missing and member job data unavailable, cannot finish crawl",
+    );
+  }
+  const isSitemap = data.mode === "kickoff_sitemap";
+  const ctx = jobContext(data);
+  const fallbackInternalOptions = {
+    teamId: data.team_id,
+    orgId: ctx.orgId ?? null,
+    zeroDataRetention: ctx.zeroDataRetention,
+  };
+  return {
+    ctx,
+    crawlerOptions: isSitemap ? null : (data.crawlerOptions ?? null),
+    scrapeOptions: isSitemap ? defaultStoredScrapeOptions : data.scrapeOptions,
+    internalOptions: isSitemap
+      ? fallbackInternalOptions
+      : (data.internalOptions ?? fallbackInternalOptions),
+    team_id: data.team_id,
+    createdAt: Date.now(),
+    zeroDataRetention: data.zeroDataRetention,
+    v1: data.v1,
+    webhook: data.webhook,
+    requestId: data.requestId,
+    origin: data.origin,
+  };
 }

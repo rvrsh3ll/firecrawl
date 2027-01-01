@@ -1,16 +1,30 @@
+import { z } from "zod";
+
 /**
  * Search Query Builder
  * Builds search queries with category filters for the search API
  */
 
-export interface CategoryInput {
-  type: "github" | "research";
-  sites?: string[];
+type KnownCategoryType = "research" | "pdf" | "developer" | "gov";
+
+interface CategoryInput {
+  type: KnownCategoryType;
+  sites?: Array<string>;
 }
+
+const categoryEntrySchema = z.union([
+  z.string(),
+  z.object({ type: z.string() }),
+]);
 
 export type CategoryOption = string | CategoryInput;
 
-export interface QueryBuilderResult {
+interface DomainFilterOptions {
+  includeDomains?: Array<string>;
+  excludeDomains?: Array<string>;
+}
+
+interface QueryBuilderResult {
   query: string;
   categoryMap: Map<string, string>;
 }
@@ -33,6 +47,24 @@ const DEFAULT_RESEARCH_SITES = [
   "medrxiv.org",
 ];
 
+export function hasCategory(
+  categories: unknown,
+  type: KnownCategoryType | "github",
+): boolean {
+  return (
+    Array.isArray(categories) &&
+    categories.some((c: unknown) => {
+      const parsed = categoryEntrySchema.safeParse(c);
+      if (!parsed.success) {
+        return false;
+      }
+      const entryType =
+        typeof parsed.data === "string" ? parsed.data : parsed.data.type;
+      return entryType === type;
+    })
+  );
+}
+
 /**
  * Builds a search query with category filters
  * @param baseQuery The base search query
@@ -41,44 +73,39 @@ const DEFAULT_RESEARCH_SITES = [
  */
 export function buildSearchQuery(
   baseQuery: string,
-  categories?: CategoryOption[],
+  categories?: Array<CategoryOption>,
+  domainOptions: DomainFilterOptions = {},
 ): QueryBuilderResult {
   const categoryMap = new Map<string, string>();
 
-  if (!categories || categories.length === 0) {
-    return {
-      query: baseQuery,
-      categoryMap,
-    };
-  }
+  const siteFilters: Array<string> = [];
+  let hasPdfFilter = false;
 
-  const siteFilters: string[] = [];
-
-  for (const category of categories) {
+  for (const category of categories ?? []) {
     if (typeof category === "string") {
       // Simple string format
-      if (category === "github") {
-        siteFilters.push("site:github.com");
-        categoryMap.set("github.com", "github");
-      } else if (category === "research") {
+      if (category === "research") {
         // Use default research sites
         for (const site of DEFAULT_RESEARCH_SITES) {
           siteFilters.push(`site:${site}`);
           categoryMap.set(site, "research");
         }
+      } else if (category === "pdf") {
+        hasPdfFilter = true;
+        categoryMap.set("__pdf__", "pdf");
       }
     } else {
       // Object format with options
-      if (category.type === "github") {
-        siteFilters.push("site:github.com");
-        categoryMap.set("github.com", "github");
-      } else if (category.type === "research") {
+      if (category.type === "research") {
         // Use custom sites if provided, otherwise defaults
         const sites = category.sites || DEFAULT_RESEARCH_SITES;
         for (const site of sites) {
           siteFilters.push(`site:${site}`);
           categoryMap.set(site, "research");
         }
+      } else if (category.type === "pdf") {
+        hasPdfFilter = true;
+        categoryMap.set("__pdf__", "pdf");
       }
     }
   }
@@ -89,8 +116,26 @@ export function buildSearchQuery(
     categoryFilter = " (" + siteFilters.join(" OR ") + ")";
   }
 
+  // Add filetype:pdf filter if PDF category is requested
+  if (hasPdfFilter) {
+    categoryFilter += " filetype:pdf";
+  }
+
+  const includeDomains = domainOptions.includeDomains ?? [];
+  const excludeDomains = domainOptions.excludeDomains ?? [];
+  // Bare `site:` operators, not a parenthesized group: some backends don't
+  // parse `(site:foo.com)` and drop the filter, leaking off-domain results.
+  const includeFilter =
+    includeDomains.length > 0
+      ? " " + includeDomains.map(domain => `site:${domain}`).join(" OR ")
+      : "";
+  const excludeFilter =
+    excludeDomains.length > 0
+      ? " " + excludeDomains.map(domain => `-site:${domain}`).join(" ")
+      : "";
+
   return {
-    query: baseQuery + categoryFilter,
+    query: baseQuery + categoryFilter + includeFilter + excludeFilter,
     categoryMap,
   };
 }
@@ -108,6 +153,12 @@ export function getCategoryFromUrl(
   try {
     const urlObj = new URL(url);
     const hostname = urlObj.hostname.toLowerCase();
+    const pathname = urlObj.pathname.toLowerCase();
+
+    // Check if URL points to a PDF file
+    if (pathname.endsWith(".pdf") && categoryMap.has("__pdf__")) {
+      return "pdf";
+    }
 
     // Direct match for GitHub
     if (hostname === "github.com" || hostname.endsWith(".github.com")) {
@@ -116,6 +167,10 @@ export function getCategoryFromUrl(
 
     // Check against category map for other sites
     for (const [site, category] of categoryMap.entries()) {
+      if (site === "__pdf__") {
+        continue;
+      } // Skip the special PDF marker
+
       if (
         hostname === site.toLowerCase() ||
         hostname.endsWith("." + site.toLowerCase())
@@ -123,7 +178,7 @@ export function getCategoryFromUrl(
         return category;
       }
     }
-  } catch (e) {
+  } catch {
     // Invalid URL, skip
   }
 
@@ -133,6 +188,6 @@ export function getCategoryFromUrl(
 /**
  * Get default research sites
  */
-export function getDefaultResearchSites(): string[] {
+export function getDefaultResearchSites(): Array<string> {
   return [...DEFAULT_RESEARCH_SITES];
 }

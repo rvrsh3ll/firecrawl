@@ -1,6 +1,6 @@
 # Pick your baseUrl here:
-# @baseUrl = http://localhost:3002
-@baseUrl = https://api.firecrawl.dev
+@baseUrl = http://localhost:3002
+# @baseUrl = https://api.firecrawl.dev
 
 ### Scrape Website
 # @name scrape
@@ -11,6 +11,44 @@ content-type: application/json
 {
   "url": "https://firecrawl.dev"
 }
+
+### Scrape Website (Replay-ready for scrape interact APIs)
+# @name scrapeForBrowser
+POST {{baseUrl}}/v2/scrape HTTP/1.1
+Authorization: Bearer {{$dotenv TEST_API_KEY}}
+content-type: application/json
+
+{
+  "url": "https://firecrawl.dev",
+  "actions": [
+    {
+      "type": "executeJavascript",
+      "script": "window.location.href = 'https://firecrawl-test-site.vercel.app'"
+    },
+    {
+      "type": "wait",
+      "milliseconds": 2000
+    }
+  ]
+}
+
+### Interact With Scrape Browser Session (POST /interact)
+@scrapeJobId = {{scrapeForBrowser.response.body.$.data.metadata.scrapeId}}
+# @name scrapeInteract
+POST {{baseUrl}}/v2/scrape/{{scrapeJobId}}/interact HTTP/1.1
+Authorization: Bearer {{$dotenv TEST_API_KEY}}
+content-type: application/json
+
+{
+  "code": "const title = await page.title(); const url = page.url(); console.log('url=', url, 'title=', JSON.stringify(title)); JSON.stringify({ url, title });",
+  "language": "node",
+  "timeout": 30
+}
+
+### Stop Interactive Browser Session (DELETE /interact)
+# @name scrapeStopInteractiveBrowser
+DELETE {{baseUrl}}/v2/scrape/{{scrapeJobId}}/interact HTTP/1.1
+Authorization: Bearer {{$dotenv TEST_API_KEY}}
 
 ### Crawl Website
 # @name crawl
@@ -52,9 +90,6 @@ content-type: application/json
         "type": "string"
       }
     }
-  },
-  "agent": {
-    "model": "fire-1"
   },
   "origin": "api-sdk"
 }
@@ -111,35 +146,3 @@ content-type: application/json
 GET {{baseUrl}}/v2/crawl/active HTTP/1.1
 Authorization: Bearer {{$dotenv TEST_API_KEY}}
 
-### Generate LLMs TXT
-# @name generateLlmsTxt
-POST {{baseUrl}}/v1/llmstxt HTTP/1.1
-Authorization: Bearer {{$dotenv TEST_API_KEY}}
-content-type: application/json
-
-{
-  "url": "https://firecrawl.dev",
-  "maxUrls": 1,
-  "showFullText": false,
-  "cache": true
-}
-
-
-### Check Generate LLMs TXT Status
-@generateLlmsTxtId = {{generateLlmsTxt.response.body.$.id}}
-# @name generateLlmsTxtStatus
-GET {{baseUrl}}/v1/llmstxt/{{generateLlmsTxtId}} HTTP/1.1
-Authorization: Bearer {{$dotenv TEST_API_KEY}}
-
-### Search with Wallet
-@paymentHeaderSearch = 'EXAMPLE-PAYMENT-HEADER'
-# @name searchWithWallet
-POST {{baseUrl}}/v1/x402/search HTTP/1.1
-Authorization: Bearer {{$dotenv TEST_API_KEY}}
-content-type: application/json
-X-Payment: {{paymentHeaderSearch}}
-
-{
-  "query": "Premier League fixtures for the 2025/26 season",
-  "limit": 2
-}

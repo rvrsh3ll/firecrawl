@@ -1,7 +1,21 @@
-import { z } from "zod";
-import { webhookSchema } from "./schema";
-import { ExtractResult } from "../../lib/extract/extraction-service";
-import { Document } from "../../controllers/v2/types";
+import type { z } from "zod";
+import type { webhookSchema } from "./schema";
+import type { Document, DocumentMetadata } from "../../controllers/v2/types";
+
+interface ExtractWebhookResult {
+  success: boolean;
+  data?: unknown;
+  extractId: string;
+  warning?: string;
+  urlTrace?: Array<unknown>;
+  error?: string;
+  tokenUsageBreakdown?: Array<unknown>;
+  llmUsage?: number;
+  totalUrlsScraped?: number;
+  sources?: Record<string, Array<string>>;
+  tokensBilled?: number;
+  creditsBilled?: number;
+}
 
 export enum WebhookEvent {
   CRAWL_STARTED = "crawl.started",
@@ -13,6 +27,8 @@ export enum WebhookEvent {
   EXTRACT_STARTED = "extract.started",
   EXTRACT_COMPLETED = "extract.completed",
   EXTRACT_FAILED = "extract.failed",
+  MONITOR_PAGE = "monitor.page",
+  MONITOR_CHECK_COMPLETED = "monitor.check.completed",
 }
 
 export type WebhookEventDataMap = {
@@ -25,75 +41,133 @@ export type WebhookEventDataMap = {
   [WebhookEvent.EXTRACT_STARTED]: ExtractStartedData;
   [WebhookEvent.EXTRACT_COMPLETED]: ExtractCompletedData;
   [WebhookEvent.EXTRACT_FAILED]: ExtractFailedData;
+  [WebhookEvent.MONITOR_PAGE]: MonitorPageData;
+  [WebhookEvent.MONITOR_CHECK_COMPLETED]: MonitorCheckCompletedData;
 };
 
 export type WebhookConfig = z.infer<typeof webhookSchema>;
 
-export interface WebhookDocument {
+interface WebhookDocument {
   content?: string;
-  markdown: string;
-  metadata: Record<string, any>;
+  markdown?: string;
+  metadata: Partial<DocumentMetadata>;
 }
 
-export interface WebhookDocumentLink {
+interface WebhookDocumentLink {
   content: WebhookDocument;
   source: string;
 }
 
+interface FailedPageWebhookDocument {
+  metadata: Partial<DocumentMetadata>;
+}
+
 interface BaseWebhookData {
   success: boolean;
-  scrapeId?: string;
   awaitWebhook?: boolean;
 }
 
 // crawl
-export interface CrawlStartedData extends BaseWebhookData {
+interface CrawlStartedData extends BaseWebhookData {
   success: true;
 }
 
-export interface CrawlPageData extends BaseWebhookData {
+interface CrawlPageData extends BaseWebhookData {
   success: boolean;
-  data: Document[] | WebhookDocumentLink[]; // links or documents (v0 compatible)
+  data:
+    | Array<Document>
+    | Array<WebhookDocumentLink>
+    | Array<FailedPageWebhookDocument>; // links or documents (v0 compatible)
+  scrapeId: string;
   error?: string;
 }
 
-export interface CrawlCompletedData extends BaseWebhookData {
+interface CrawlCompletedData extends BaseWebhookData {
   success: true;
-  data: Document[] | WebhookDocumentLink[]; // empty array or links (v0 compatible)
-}
-
-export interface CrawlFailedData extends BaseWebhookData {
-  success: false;
-  error: string;
+  data: Array<Document> | Array<WebhookDocumentLink>; // empty array or links (v0 compatible)
 }
 
 // batch scrape
-export interface BatchScrapeStartedData extends BaseWebhookData {
+interface BatchScrapeStartedData extends BaseWebhookData {
   success: true;
 }
 
-export interface BatchScrapePageData extends BaseWebhookData {
+interface BatchScrapePageData extends BaseWebhookData {
   success: boolean;
-  data: Document[];
+  data: Array<Document> | Array<FailedPageWebhookDocument>;
+  scrapeId: string;
   error?: string; // more v0 tomfoolery
 }
 
-export interface BatchScrapeCompletedData extends BaseWebhookData {
+interface BatchScrapeCompletedData extends BaseWebhookData {
   success: true;
-  data: WebhookDocumentLink[];
+  data: Array<WebhookDocumentLink>;
 }
 
 // extract
-export interface ExtractStartedData extends BaseWebhookData {
+interface ExtractStartedData extends BaseWebhookData {
   success: true;
 }
 
-export interface ExtractCompletedData extends BaseWebhookData {
+interface ExtractCompletedData extends BaseWebhookData {
   success: true;
-  data: ExtractResult[];
+  data: Array<ExtractWebhookResult>;
 }
 
-export interface ExtractFailedData extends BaseWebhookData {
+interface ExtractFailedData extends BaseWebhookData {
   success: false;
   error: string;
+}
+
+// monitor
+interface MonitorPageJudgment {
+  meaningful: boolean;
+  confidence: "high" | "medium" | "low";
+  reason: string;
+  meaningfulChanges: Array<{
+    type: "added" | "removed" | "changed";
+    before: string | null;
+    after: string | null;
+    reason: string;
+  }>;
+}
+
+interface MonitorPageDiff {
+  text?: string;
+  json?: Record<string, { previous: unknown; current: unknown }>;
+}
+
+interface MonitorPageData extends BaseWebhookData {
+  success: boolean;
+  data: Array<{
+    monitorId: string;
+    checkId: string;
+    url: string;
+    status: string;
+    previousScrapeId?: string | null;
+    currentScrapeId?: string | null;
+    error?: string | null;
+    isMeaningful: boolean | null;
+    judgment?: MonitorPageJudgment | null;
+    diff?: MonitorPageDiff | null;
+  }>;
+  error?: string;
+}
+
+interface MonitorCheckCompletedData extends BaseWebhookData {
+  success: boolean;
+  data: Array<{
+    monitorId: string;
+    checkId: string;
+    status: string;
+    summary: {
+      totalPages: number;
+      same: number;
+      changed: number;
+      new: number;
+      removed: number;
+      error: number;
+    };
+  }>;
+  error?: string;
 }

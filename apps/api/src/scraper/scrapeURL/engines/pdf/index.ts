@@ -1,328 +1,453 @@
-import { Meta } from "../..";
-import { EngineScrapeResult } from "..";
-import * as marked from "marked";
-import { robustFetch } from "../../lib/fetch";
-import { z } from "zod";
-import * as Sentry from "@sentry/node";
-import escapeHtml from "escape-html";
-import PdfParse from "pdf-parse";
-import { downloadFile, fetchFileToBuffer } from "../utils/downloadFile";
+import type { Meta } from "../..";
+import { config } from "../../../../config";
+import type { EngineScrapeResult } from "..";
+import {
+  downloadFile,
+  fetchFileGuardingProxyFailure,
+  fetchFileToBuffer,
+  fileSizeLimitReason,
+} from "../utils/downloadFile";
+import { safeMarkdownToHtml } from "./markdownToHtml";
 import {
   PDFAntibotError,
+  PDFFetchProxyError,
   PDFInsufficientTimeError,
+  PDFOCRRequiredError,
   PDFPrefetchFailed,
-  RemoveFeatureError,
+  EngineUnsuccessfulError,
+  UnsupportedFileError,
 } from "../../error";
-import { readFile, unlink } from "node:fs/promises";
-import path from "node:path";
-import type { Response } from "undici";
-import {
-  getPdfResultFromCache,
-  savePdfResultToCache,
-} from "../../../../lib/gcs-pdf-cache";
-import { AbortManagerThrownError } from "../../lib/abortManager";
+import { open, readFile, stat, unlink } from "node:fs/promises";
 import {
   shouldParsePDF,
   getPDFMaxPages,
+  getPDFMode,
 } from "../../../../controllers/v2/types";
-import { getPdfMetadata } from "@mendable/firecrawl-rs";
+import type { PDFMode } from "../../../../controllers/v2/types";
+import { processPdf, detectPdf } from "@mendable/firecrawl-rs";
+import { MILLISECONDS_PER_PAGE, PDF_DOWNLOAD_MAX_FILE_SIZE } from "./types";
+import type { PDFProcessorResult } from "./types";
+import {
+  emitNativeLogs,
+  extractAndEmitNativeLogs,
+} from "../../../../lib/native-logging";
+import { withSpan, setSpanAttributes } from "../../../../lib/otel-tracer";
+import { hasFilePrefetchEngine } from "../utils/specialtyHandler";
+import { scrapePDFWithParsePDF } from "./pdfParse";
+import { reconcilePageCountWithPdfParse } from "./pageCount";
+import { isPdfBuffer, PDF_SNIFF_WINDOW } from "./pdfUtils";
+import { completeTruncatedHandoff } from "./truncatedHandoff";
+import { withPdfExtractionPermit } from "./semaphore";
+import { hasFormatOfType } from "../../../../lib/format-utils";
 
-type PDFProcessorResult = { html: string; markdown?: string };
+export {
+  detectPdf,
+  isPdfBuffer,
+  PDF_SNIFF_WINDOW,
+  processPdf,
+  reconcilePageCountWithPdfParse,
+  scrapePDFWithParsePDF,
+  withPdfExtractionPermit,
+};
 
-const MAX_FILE_SIZE = 19 * 1024 * 1024; // 19MB
-const MILLISECONDS_PER_PAGE = 150;
-
-async function scrapePDFWithRunPodMU(
-  meta: Meta,
-  tempFilePath: string,
-  base64Content: string,
-  maxPages?: number,
-): Promise<PDFProcessorResult> {
-  meta.logger.debug("Processing PDF document with RunPod MU", {
-    tempFilePath,
-  });
-
-  if (!maxPages) {
-    try {
-      const cachedResult = await getPdfResultFromCache(base64Content);
-      if (cachedResult) {
-        meta.logger.info("Using cached RunPod MU result for PDF", {
-          tempFilePath,
-        });
-        return cachedResult;
-      }
-    } catch (error) {
-      meta.logger.warn("Error checking PDF cache, proceeding with RunPod MU", {
-        error,
-        tempFilePath,
-      });
-    }
+/** Check if the PDF is eligible for Rust extraction, returning a rejection reason or null. */
+export function getIneligibleReason(
+  result: Awaited<ReturnType<typeof processPdf>>,
+): string | null {
+  if (result.pdfType !== "TextBased") {
+    return `pdfType=${result.pdfType}`;
   }
-
-  meta.abort.throwIfAborted();
-
-  meta.logger.info("Max Pdf pages", {
-    tempFilePath,
-    maxPages,
-  });
-
-  const podStart = await robustFetch({
-    url:
-      "https://api.runpod.ai/v2/" + process.env.RUNPOD_MU_POD_ID + "/runsync",
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${process.env.RUNPOD_MU_API_KEY}`,
-    },
-    body: {
-      input: {
-        file_content: base64Content,
-        filename: path.basename(tempFilePath) + ".pdf",
-        timeout: meta.abort.scrapeTimeout(),
-        created_at: Date.now(),
-        ...(maxPages !== undefined && { max_pages: maxPages }),
-      },
-    },
-    logger: meta.logger.child({
-      method: "scrapePDFWithRunPodMU/runsync/robustFetch",
-    }),
-    schema: z.object({
-      id: z.string(),
-      status: z.string(),
-      output: z
-        .object({
-          markdown: z.string(),
-        })
-        .optional(),
-    }),
-    mock: meta.mock,
-    abort: meta.abort.asSignal(),
-  });
-
-  let status: string = podStart.status;
-  let result: { markdown: string } | undefined = podStart.output;
-
-  if (status === "IN_QUEUE" || status === "IN_PROGRESS") {
-    do {
-      meta.abort.throwIfAborted();
-      await new Promise(resolve => setTimeout(resolve, 2500));
-      meta.abort.throwIfAborted();
-      const podStatus = await robustFetch({
-        url: `https://api.runpod.ai/v2/${process.env.RUNPOD_MU_POD_ID}/status/${podStart.id}`,
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${process.env.RUNPOD_MU_API_KEY}`,
-        },
-        logger: meta.logger.child({
-          method: "scrapePDFWithRunPodMU/status/robustFetch",
-        }),
-        schema: z.object({
-          status: z.string(),
-          output: z
-            .object({
-              markdown: z.string(),
-            })
-            .optional(),
-        }),
-        mock: meta.mock,
-        abort: meta.abort.asSignal(),
-      });
-      status = podStatus.status;
-      result = podStatus.output;
-    } while (status !== "COMPLETED" && status !== "FAILED");
+  if (result.confidence < 0.95) {
+    return `confidence=${result.confidence}`;
   }
-
-  if (status === "FAILED") {
-    throw new Error("RunPod MU failed to parse PDF");
+  if (result.isComplex) {
+    return "complex layout (tables/columns)";
   }
-
-  if (!result) {
-    throw new Error("RunPod MU returned no result");
+  if (!result.markdown?.length) {
+    return "empty markdown (unexpected for TextBased)";
   }
-
-  const processorResult = {
-    markdown: result.markdown,
-    html: await marked.parse(result.markdown, { async: true }),
-  };
-
-  if (!meta.internalOptions.zeroDataRetention) {
-    try {
-      await savePdfResultToCache(base64Content, processorResult);
-    } catch (error) {
-      meta.logger.warn("Error saving PDF to cache", {
-        error,
-        tempFilePath,
-      });
-    }
-  }
-
-  return processorResult;
+  return null;
 }
 
-async function scrapePDFWithParsePDF(
+/**
+ * Guards direct PDF downloads so a proxy tunneling failure converts into
+ * PDFFetchProxyError for browser fallback recovery.
+ */
+export function fetchPdfFileGuardingProxyFailure<T>(
   meta: Meta,
-  tempFilePath: string,
-): Promise<PDFProcessorResult> {
-  meta.logger.debug("Processing PDF document with parse-pdf", { tempFilePath });
-
-  const result = await PdfParse(await readFile(tempFilePath));
-  const escaped = escapeHtml(result.text);
-
-  return {
-    markdown: escaped,
-    html: escaped,
-  };
+  fetch: () => Promise<T>,
+): Promise<T> {
+  return fetchFileGuardingProxyFailure(
+    {
+      prefetch: meta.pdfPrefetch,
+      flagMandated:
+        (meta.internalOptions.forceEngine === undefined &&
+          meta.featureFlags.has("pdf")) ||
+        meta.internalOptions.forceEngine === "pdf",
+      makeError: () => new PDFFetchProxyError(),
+    },
+    fetch,
+  );
 }
 
 export async function scrapePDF(meta: Meta): Promise<EngineScrapeResult> {
+  if (
+    hasFilePrefetchEngine() &&
+    meta.internalOptions.forceEngine === undefined &&
+    (meta.pdfPrefetch === undefined || meta.pdfPrefetch === null)
+  ) {
+    if (
+      (meta.documentPrefetch !== undefined && meta.documentPrefetch !== null) ||
+      (meta.imagePrefetch !== undefined && meta.imagePrefetch !== null) ||
+      !meta.featureFlags.has("pdf")
+    ) {
+      throw new EngineUnsuccessfulError("pdf");
+    }
+    throw new PDFAntibotError();
+  }
+
   const shouldParse = shouldParsePDF(meta.options.parsers);
   const maxPages = getPDFMaxPages(meta.options.parsers);
+  const mode: PDFMode = getPDFMode(meta.options.parsers);
+  const wantsRawBase64 =
+    hasFormatOfType(meta.options.formats, "rawBase64") !== undefined;
+
+  const prefetch =
+    meta.pdfPrefetch !== undefined && meta.pdfPrefetch !== null
+      ? await completeTruncatedHandoff(
+          meta,
+          meta.pdfPrefetch,
+          PDF_DOWNLOAD_MAX_FILE_SIZE,
+        )
+      : meta.pdfPrefetch;
 
   if (!shouldParse) {
-    if (meta.pdfPrefetch !== undefined && meta.pdfPrefetch !== null) {
-      const content = (await readFile(meta.pdfPrefetch.filePath)).toString(
-        "base64",
-      );
-      return {
-        url: meta.pdfPrefetch.url ?? meta.rewrittenUrl ?? meta.url,
-        statusCode: meta.pdfPrefetch.status,
-
-        html: content,
-        markdown: content,
-
-        proxyUsed: meta.pdfPrefetch.proxyUsed,
-      };
-    } else {
-      const file = await fetchFileToBuffer(meta.rewrittenUrl ?? meta.url, {
-        headers: meta.options.headers,
-      });
-
-      const ct = file.response.headers.get("Content-Type");
-      if (ct && !ct.includes("application/pdf")) {
-        // if downloaded file wasn't a PDF
-        if (meta.pdfPrefetch === undefined) {
-          throw new PDFAntibotError();
-        } else {
-          throw new PDFPrefetchFailed();
+    if (prefetch !== undefined && prefetch !== null) {
+      let consumed = false;
+      try {
+        const prefetchSize = (await stat(prefetch.filePath)).size;
+        if (prefetchSize > PDF_DOWNLOAD_MAX_FILE_SIZE) {
+          throw new UnsupportedFileError(
+            fileSizeLimitReason(PDF_DOWNLOAD_MAX_FILE_SIZE),
+          );
+        }
+        const content = (await readFile(prefetch.filePath)).toString("base64");
+        consumed = true;
+        return {
+          url: prefetch.url ?? meta.rewrittenUrl ?? meta.url,
+          statusCode: prefetch.status,
+          html: content,
+          markdown: content,
+          rawBase64: wantsRawBase64 ? content : undefined,
+          contentType: "application/pdf",
+          proxyUsed: prefetch.proxyUsed,
+        };
+      } finally {
+        if (consumed || prefetch !== meta.pdfPrefetch) {
+          try {
+            await unlink(prefetch.filePath);
+          } catch (error: unknown) {
+            meta.logger?.warn("Failed to clean up temporary PDF file", {
+              error,
+              tempFilePath: prefetch.filePath,
+            });
+          }
         }
       }
-
-      const content = file.buffer.toString("base64");
-      return {
-        url: file.response.url,
-        statusCode: file.response.status,
-
-        html: content,
-        markdown: content,
-
-        proxyUsed: "basic",
-      };
     }
+
+    const file = await fetchPdfFileGuardingProxyFailure(meta, () =>
+      fetchFileToBuffer(
+        meta.rewrittenUrl ?? meta.url,
+        meta.options.skipTlsVerification,
+        {
+          headers: meta.options.headers,
+          signal: meta.abort.asSignal(),
+        },
+        PDF_DOWNLOAD_MAX_FILE_SIZE,
+      ),
+    );
+
+    if (!isPdfBuffer(file.buffer)) {
+      if (meta.pdfPrefetch === undefined || meta.pdfPrefetch === null) {
+        if (!meta.featureFlags.has("pdf")) {
+          throw new EngineUnsuccessfulError("pdf");
+        }
+        throw new PDFAntibotError();
+      }
+      throw new PDFPrefetchFailed();
+    }
+
+    const content = file.buffer.toString("base64");
+    return {
+      url: file.response.url,
+      statusCode: file.response.status,
+      html: content,
+      markdown: content,
+      rawBase64: wantsRawBase64 ? content : undefined,
+      contentType: "application/pdf",
+      proxyUsed: "basic",
+    };
   }
 
   const { response, tempFilePath } =
-    meta.pdfPrefetch !== undefined && meta.pdfPrefetch !== null
-      ? { response: meta.pdfPrefetch, tempFilePath: meta.pdfPrefetch.filePath }
-      : await downloadFile(meta.id, meta.rewrittenUrl ?? meta.url, {
-          headers: meta.options.headers,
-        });
+    prefetch !== undefined && prefetch !== null
+      ? { response: prefetch, tempFilePath: prefetch.filePath }
+      : await fetchPdfFileGuardingProxyFailure(meta, () =>
+          downloadFile(
+            meta.id,
+            meta.rewrittenUrl ?? meta.url,
+            meta.options.skipTlsVerification,
+            {
+              headers: meta.options.headers,
+              signal: meta.abort.asSignal(),
+            },
+            PDF_DOWNLOAD_MAX_FILE_SIZE,
+          ),
+        );
 
-  if ((response as any).headers) {
-    // if downloadFile was used
-    const r: Response = response as any;
-    const ct = r.headers.get("Content-Type");
-    if (ct && !ct.includes("application/pdf")) {
-      // if downloaded file wasn't a PDF
-      if (meta.pdfPrefetch === undefined) {
+  try {
+    const header = Buffer.alloc(PDF_SNIFF_WINDOW);
+    const fh = await open(tempFilePath, "r");
+    let headerBytesRead: number;
+    try {
+      ({ bytesRead: headerBytesRead } = await fh.read(
+        header,
+        0,
+        PDF_SNIFF_WINDOW,
+        0,
+      ));
+    } finally {
+      await fh.close();
+    }
+
+    if (!isPdfBuffer(header.subarray(0, headerBytesRead))) {
+      if (meta.pdfPrefetch === undefined || meta.pdfPrefetch === null) {
+        if (!meta.featureFlags.has("pdf")) {
+          throw new EngineUnsuccessfulError("pdf");
+        }
         throw new PDFAntibotError();
-      } else {
-        throw new PDFPrefetchFailed();
+      }
+      throw new PDFPrefetchFailed();
+    }
+
+    if (wantsRawBase64) {
+      const fileSize = (await stat(tempFilePath)).size;
+      if (fileSize > PDF_DOWNLOAD_MAX_FILE_SIZE) {
+        throw new UnsupportedFileError(
+          fileSizeLimitReason(PDF_DOWNLOAD_MAX_FILE_SIZE),
+        );
       }
     }
-  }
 
-  const pdfMetadata = await getPdfMetadata(tempFilePath);
-  const effectivePageCount = maxPages
-    ? Math.min(pdfMetadata.numPages, maxPages)
-    : pdfMetadata.numPages;
+    let result: PDFProcessorResult | null = null;
+    let effectivePageCount = 0;
+    let totalPageCount: number | undefined;
+    let metadataTitle: string | undefined;
 
-  if (
-    effectivePageCount * MILLISECONDS_PER_PAGE >
-    (meta.abort.scrapeTimeout() ?? Infinity)
-  ) {
-    throw new PDFInsufficientTimeError(
-      effectivePageCount,
-      effectivePageCount * MILLISECONDS_PER_PAGE + 5000,
-    );
-  }
+    const rustEnabled = !!config.PDF_RUST_EXTRACT_ENABLE;
+    const logger = meta.logger.child({ method: "scrapePDF/processPdf" });
 
-  let result: PDFProcessorResult | null = null;
+    if (!rustEnabled) {
+      try {
+        const nativeCtx = {
+          scrapeId: meta.id,
+          url: meta.rewrittenUrl ?? meta.url,
+        };
+        const startedAt = Date.now();
+        const detection = await withSpan("native.pdf.detect", async span => {
+          const detected = await withPdfExtractionPermit(() =>
+            detectPdf(tempFilePath, nativeCtx),
+          );
+          setSpanAttributes(span, {
+            "native.module": "pdf",
+            "native.pdf_type": detected.pdfType,
+            "native.page_count": detected.pageCount,
+          });
+          emitNativeLogs(detected.logs, meta.logger, "pdf.detect");
+          return detected;
+        });
 
-  const base64Content = (await readFile(tempFilePath)).toString("base64");
+        logger.info("detectPdf completed", {
+          durationMs: Date.now() - startedAt,
+          pdfType: detection.pdfType,
+          pageCount: detection.pageCount,
+          url: meta.rewrittenUrl ?? meta.url,
+          rustEnabled,
+          mode,
+        });
 
-  // First try RunPod MU if conditions are met
-  if (
-    base64Content.length < MAX_FILE_SIZE &&
-    process.env.RUNPOD_MU_API_KEY &&
-    process.env.RUNPOD_MU_POD_ID
-  ) {
-    try {
-      result = await scrapePDFWithRunPodMU(
+        totalPageCount = detection.pageCount;
+        effectivePageCount = maxPages
+          ? Math.min(detection.pageCount, maxPages)
+          : detection.pageCount;
+        metadataTitle = detection.title ?? undefined;
+
+        if (
+          mode === "fast" &&
+          (detection.pdfType === "Scanned" ||
+            detection.pdfType === "ImageBased")
+        ) {
+          throw new PDFOCRRequiredError(detection.pdfType);
+        }
+      } catch (error: unknown) {
+        if (error instanceof PDFOCRRequiredError) {
+          throw error;
+        }
+        extractAndEmitNativeLogs(error, meta.logger, "pdf.detect");
+        logger.warn("detectPdf failed", {
+          error,
+          url: meta.rewrittenUrl ?? meta.url,
+        });
+      }
+    } else {
+      try {
+        const nativeCtx = {
+          scrapeId: meta.id,
+          url: meta.rewrittenUrl ?? meta.url,
+        };
+        const startedAt = Date.now();
+        const pdfResult = await withSpan("native.pdf.process", async span => {
+          const processed = await withPdfExtractionPermit(() =>
+            processPdf(tempFilePath, maxPages ?? undefined, nativeCtx),
+          );
+          setSpanAttributes(span, {
+            "native.module": "pdf",
+            "native.pdf_type": processed.pdfType,
+            "native.page_count": processed.pageCount,
+          });
+          emitNativeLogs(processed.logs, meta.logger, "pdf.process");
+          return processed;
+        });
+
+        logger.info("processPdf completed", {
+          durationMs: Date.now() - startedAt,
+          pdfType: pdfResult.pdfType,
+          pageCount: pdfResult.pageCount,
+          confidence: pdfResult.confidence,
+          isComplex: pdfResult.isComplex,
+          markdownLength: pdfResult.markdown?.length ?? 0,
+          url: meta.rewrittenUrl ?? meta.url,
+          mode,
+        });
+
+        totalPageCount = pdfResult.pageCount;
+        effectivePageCount = maxPages
+          ? Math.min(pdfResult.pageCount, maxPages)
+          : pdfResult.pageCount;
+        metadataTitle = pdfResult.title ?? undefined;
+
+        const ineligibleReason = getIneligibleReason(pdfResult);
+        const eligible = !ineligibleReason;
+
+        logger.info("Rust PDF eligibility", {
+          rust_pdf_eligible: eligible,
+          reason: ineligibleReason ?? "eligible",
+          url: meta.rewrittenUrl ?? meta.url,
+          pdfType: pdfResult.pdfType,
+          isComplex: pdfResult.isComplex,
+          pageCount: pdfResult.pageCount,
+          confidence: pdfResult.confidence,
+          mode,
+        });
+
+        if (
+          mode === "fast" &&
+          (pdfResult.pdfType === "Scanned" ||
+            pdfResult.pdfType === "ImageBased")
+        ) {
+          throw new PDFOCRRequiredError(pdfResult.pdfType);
+        }
+
+        if (eligible && pdfResult.markdown) {
+          const html = await safeMarkdownToHtml(
+            pdfResult.markdown,
+            logger,
+            meta.id,
+          );
+          result = { markdown: pdfResult.markdown, html };
+        }
+      } catch (error: unknown) {
+        if (error instanceof PDFOCRRequiredError) {
+          throw error;
+        }
+        extractAndEmitNativeLogs(error, meta.logger, "pdf.process");
+        logger.warn("processPdf failed, falling back to PdfParse", {
+          error,
+          url: meta.rewrittenUrl ?? meta.url,
+        });
+      }
+    }
+
+    if (
+      !result &&
+      effectivePageCount > 0 &&
+      effectivePageCount * MILLISECONDS_PER_PAGE >
+        (meta.abort.scrapeTimeout() ?? Infinity)
+    ) {
+      throw new PDFInsufficientTimeError(
+        effectivePageCount,
+        effectivePageCount * MILLISECONDS_PER_PAGE + 5000,
+      );
+    }
+
+    if (!result) {
+      result = await scrapePDFWithParsePDF(
         {
           ...meta,
           logger: meta.logger.child({
-            method: "scrapePDF/scrapePDFWithRunPodMU",
+            method: "scrapePDF/scrapePDFWithParsePDF",
           }),
         },
         tempFilePath,
-        base64Content,
-        maxPages,
+        maxPages ?? undefined,
       );
-    } catch (error) {
-      if (
-        error instanceof RemoveFeatureError ||
-        error instanceof AbortManagerThrownError
-      ) {
-        throw error;
+      effectivePageCount = reconcilePageCountWithPdfParse(
+        effectivePageCount,
+        result,
+      );
+      if (totalPageCount === undefined && result.pageCount !== undefined) {
+        totalPageCount = result.pageCount;
       }
-      meta.logger.warn(
-        "RunPod MU failed to parse PDF (could be due to timeout) -- falling back to parse-pdf",
-        { error },
-      );
-      Sentry.captureException(error);
+    }
+
+    let rawBase64: string | undefined;
+    if (wantsRawBase64) {
+      const fileSize = (await stat(tempFilePath)).size;
+      if (fileSize > PDF_DOWNLOAD_MAX_FILE_SIZE) {
+        throw new UnsupportedFileError(
+          fileSizeLimitReason(PDF_DOWNLOAD_MAX_FILE_SIZE),
+        );
+      }
+      rawBase64 = (await readFile(tempFilePath)).toString("base64");
+    }
+
+    return {
+      url: response.url ?? meta.rewrittenUrl ?? meta.url,
+      statusCode: response.status,
+      html: result?.html ?? "",
+      markdown: result?.markdown ?? "",
+      rawBase64,
+      pdfMetadata: {
+        numPages: effectivePageCount,
+        totalPages: totalPageCount,
+        title: metadataTitle,
+      },
+      contentType: "application/pdf",
+      proxyUsed: prefetch?.proxyUsed ?? "basic",
+    };
+  } finally {
+    try {
+      await unlink(tempFilePath);
+    } catch (error: unknown) {
+      meta.logger?.warn("Failed to clean up temporary PDF file", {
+        error,
+        tempFilePath,
+      });
     }
   }
-
-  // If RunPod MU failed or wasn't attempted, use PdfParse
-  if (!result) {
-    result = await scrapePDFWithParsePDF(
-      {
-        ...meta,
-        logger: meta.logger.child({
-          method: "scrapePDF/scrapePDFWithParsePDF",
-        }),
-      },
-      tempFilePath,
-    );
-  }
-
-  await unlink(tempFilePath);
-
-  return {
-    url: response.url ?? meta.rewrittenUrl ?? meta.url,
-    statusCode: response.status,
-    html: result?.html ?? "",
-    markdown: result?.markdown ?? "",
-    pdfMetadata: {
-      // Rust parser gets the metadata incorrectly, so we overwrite the page count here with the effective page count
-      // TODO: fix this later
-      numPages: effectivePageCount,
-      title: pdfMetadata.title,
-    },
-
-    proxyUsed: "basic",
-  };
 }
 
-export function pdfMaxReasonableTime(meta: Meta): number {
-  return 120000; // Infinity, really
+export function pdfMaxReasonableTime(_meta: Meta): number {
+  return 120_000;
 }

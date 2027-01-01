@@ -1,29 +1,87 @@
-import { getScrapeQueue, getScrapeQueueEvents } from "./queue-service";
-import { v4 as uuidv4 } from "uuid";
-import { NotificationType, RateLimiterMode, WebScraperOptions } from "../types";
-import * as Sentry from "@sentry/node";
+import { v7 as uuidv7 } from "uuid";
+import type { ScrapeJobData } from "../types";
 import {
   cleanOldConcurrencyLimitEntries,
   getConcurrencyLimitActiveJobs,
   getConcurrencyQueueJobsCount,
   getCrawlConcurrencyLimitActiveJobs,
+  getTeamQueueLimit,
+  MAX_BACKLOG_TIMEOUT_MS,
+  observeJobEnqueued,
   pushConcurrencyLimitActiveJob,
   pushConcurrencyLimitedJob,
+  pushConcurrencyLimitedJobs,
   pushCrawlConcurrencyLimitActiveJob,
+  QueueFullError,
 } from "../lib/concurrency-limit";
 import { logger as _logger } from "../lib/logger";
-import { sendNotificationWithCustomDays } from "./notification/email_notification";
-import { shouldSendConcurrencyLimitNotification } from "./notification/notification-check";
-import { getACUC, getACUCTeam } from "../controllers/auth";
-import { getJobFromGCS, removeJobFromGCS } from "../lib/gcs-jobs";
-import { Document } from "../controllers/v1/types";
+import type { Document } from "../controllers/v2/types";
+import { service } from "../service";
 import { getCrawl } from "../lib/crawl-redis";
-import { Logger } from "winston";
-import { Job } from "bullmq";
-import { ScrapeJobTimeoutError, TransportableError } from "../lib/error";
+import { recordCrawlStateMissing } from "../lib/crawl-state-metrics";
+import { currentLimits } from "../lib/limits";
+import { jobContext } from "../lib/request-context";
+import type { Logger } from "winston";
+import { isTransportableError, ScrapeJobTimeoutError } from "../lib/error";
 import { deserializeTransportableError } from "../lib/error-serde";
-import { robustFetch } from "../scraper/scrapeURL/lib/fetch";
-import { abTestJob } from "./ab-test";
+import type { NuQJob } from "./worker/nuq";
+import { scrapeQueue } from "./worker/nuq";
+import {
+  fdbEnqueueScrapeJobs,
+  resolveJobBackend,
+  scrapeQueue as routedScrapeQueue,
+} from "./worker/nuq-router";
+import {
+  nuqFdbHealthCheck,
+  scrapeQueueFdb,
+  withFdbTimeout,
+} from "./worker/nuq-fdb";
+import { z } from "zod";
+import { serializeTraceContext } from "../lib/otel-tracer";
+import type { RequestContext } from "../service/request-context";
+import { installedService } from "../service/service";
+
+interface ConcurrencyLimitedPayload {
+  ctx: RequestContext;
+  limit: number;
+  isCrawlOrBatch: boolean;
+  exceededBacklog?: boolean;
+}
+
+const crawlerDelaySchema = z.object({
+  delay: z.union([z.number(), z.string()]),
+});
+
+function getCrawlerDelay(crawlerOptions: unknown): number | undefined {
+  const parsed = crawlerDelaySchema.safeParse(crawlerOptions);
+  if (!parsed.success) {
+    return undefined;
+  }
+  const raw = parsed.data.delay;
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) ? raw : undefined;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  const parsedNumber = Number(trimmed);
+  return Number.isFinite(parsedNumber) ? parsedNumber : undefined;
+}
+
+// Queue-wait deadline for a backlogged job (how long its owner still cares about the result)
+function backlogTimeoutMs(data: ScrapeJobData): number {
+  if (typeof data.backlogTimeoutMs === "number") {
+    return data.backlogTimeoutMs;
+  }
+  if (data.crawl_id) {
+    return MAX_BACKLOG_TIMEOUT_MS;
+  }
+  if (data.mode === "single_urls") {
+    return data.scrapeOptions.timeout ?? 60 * 1000;
+  }
+  return 60 * 1000;
+}
 
 /**
  * Checks if a job is a crawl or batch scrape based on its options
@@ -31,7 +89,7 @@ import { abTestJob } from "./ab-test";
  * @returns true if the job is either a crawl or batch scrape
  */
 function isCrawlOrBatchScrape(options: {
-  crawlerOptions?: any;
+  crawlerOptions?: unknown;
   crawl_id?: string;
 }): boolean {
   // If crawlerOptions exists, it's a crawl
@@ -39,38 +97,160 @@ function isCrawlOrBatchScrape(options: {
   return !!options.crawlerOptions || !!options.crawl_id;
 }
 
+function observeConcurrencyLimited(
+  data: ScrapeJobData,
+  limit: number,
+  extra?: { exceededBacklog?: boolean },
+): void {
+  const hooks = installedService()?.hooks;
+  if (!hooks?.has("concurrency.limited")) {
+    return;
+  }
+  const event: ConcurrencyLimitedPayload = {
+    ctx: jobContext(data),
+    limit,
+    isCrawlOrBatch: isCrawlOrBatchScrape(data),
+  };
+  if (extra?.exceededBacklog !== undefined) {
+    event.exceededBacklog = extra.exceededBacklog;
+  }
+  hooks.observe("concurrency.limited", event);
+}
+
 async function _addScrapeJobToConcurrencyQueue(
-  webScraperOptions: any,
-  options: any,
+  webScraperOptions: ScrapeJobData,
   jobId: string,
-  jobPriority: number,
+  priority: number = 0,
+  listenable: boolean = false,
 ) {
+  await scrapeQueue.addJob(
+    jobId,
+    {
+      ...webScraperOptions,
+      concurrencyLimited: true,
+    },
+    {
+      priority,
+      listenable,
+      ownerId: webScraperOptions.team_id ?? undefined,
+      groupId: webScraperOptions.crawl_id ?? undefined,
+      backlogged: true,
+      backloggedTimesOutAt: new Date(
+        Date.now() + backlogTimeoutMs(webScraperOptions),
+      ),
+    },
+  );
+
   await pushConcurrencyLimitedJob(
     webScraperOptions.team_id,
     {
       id: jobId,
       data: webScraperOptions,
-      opts: {
-        ...options,
-        priority: jobPriority,
-        jobId: jobId,
-      },
-      priority: jobPriority,
+      priority,
+      listenable,
     },
-    webScraperOptions.crawl_id
-      ? Infinity
-      : (webScraperOptions.scrapeOptions?.timeout ?? 60 * 1000),
+    backlogTimeoutMs(webScraperOptions),
   );
 }
 
-export async function _addScrapeJobToBullMQ(
-  webScraperOptions: WebScraperOptions,
-  options: any,
-  jobId: string,
-  jobPriority: number,
-): Promise<Job> {
-  abTestJob(webScraperOptions);
+async function _addScrapeJobsToConcurrencyQueue(
+  jobs: Array<{
+    data: ScrapeJobData;
+    jobId: string;
+    priority: number;
+    listenable?: boolean;
+  }>,
+) {
+  await scrapeQueue.addJobs(
+    jobs.map(job => ({
+      id: job.jobId,
+      data: job.data,
+      options: {
+        priority: job.priority,
+        listenable: job.listenable ?? false,
+        ownerId: job.data.team_id ?? undefined,
+        groupId: job.data.crawl_id ?? undefined,
+        backlogged: true,
+        backloggedTimesOutAt: new Date(Date.now() + backlogTimeoutMs(job.data)),
+      },
+    })),
+  );
 
+  const jobsByTeam = new Map<
+    string,
+    Array<{
+      job: {
+        id: string;
+        data: ScrapeJobData;
+        priority: number;
+        listenable: boolean;
+      };
+      timeout: number;
+    }>
+  >();
+
+  for (const job of jobs) {
+    const teamId = job.data.team_id;
+    let teamJobs = jobsByTeam.get(teamId);
+    if (!teamJobs) {
+      teamJobs = [];
+      jobsByTeam.set(teamId, teamJobs);
+    }
+    teamJobs.push({
+      job: {
+        id: job.jobId,
+        data: job.data,
+        priority: job.priority,
+        listenable: job.listenable ?? false,
+      },
+      timeout: backlogTimeoutMs(job.data),
+    });
+  }
+
+  for (const [teamId, teamJobs] of jobsByTeam) {
+    await pushConcurrencyLimitedJobs(teamId, teamJobs);
+  }
+}
+
+export async function _addScrapeJobToBullMQ(
+  webScraperOptions: ScrapeJobData,
+  jobId: string,
+  priority: number = 0,
+  listenable: boolean = false,
+): Promise<NuQJob<ScrapeJobData>> {
+  // direct adds bypass the gates; on the FDB backend that's a slotless enqueue
+  if ((await resolveJobBackend(webScraperOptions)) === "fdb") {
+    const { jobs } = await fdbEnqueueScrapeJobs(
+      [
+        {
+          jobId,
+          data: webScraperOptions,
+          priority,
+          listenable,
+          backlogTimeoutMs: backlogTimeoutMs(webScraperOptions),
+        },
+      ],
+      webScraperOptions.team_id,
+      { bypassGate: true },
+    );
+    observeJobEnqueued(jobId, webScraperOptions);
+    return jobs[0];
+  }
+
+  return _addScrapeJobToBullMQPg(
+    webScraperOptions,
+    jobId,
+    priority,
+    listenable,
+  );
+}
+
+async function _addScrapeJobToBullMQPg(
+  webScraperOptions: ScrapeJobData,
+  jobId: string,
+  priority: number = 0,
+  listenable: boolean = false,
+): Promise<NuQJob<ScrapeJobData>> {
   if (webScraperOptions && webScraperOptions.team_id) {
     await pushConcurrencyLimitActiveJob(
       webScraperOptions.team_id,
@@ -80,7 +260,7 @@ export async function _addScrapeJobToBullMQ(
 
     if (webScraperOptions.crawl_id) {
       const sc = await getCrawl(webScraperOptions.crawl_id);
-      if (webScraperOptions.crawlerOptions?.delay || sc?.maxConcurrency) {
+      if (!sc || getCrawlerDelay(sc.crawlerOptions) || sc.maxConcurrency) {
         await pushCrawlConcurrencyLimitActiveJob(
           webScraperOptions.crawl_id,
           jobId,
@@ -90,210 +270,450 @@ export async function _addScrapeJobToBullMQ(
     }
   }
 
-  return await getScrapeQueue().add(jobId, webScraperOptions, {
-    ...options,
-    priority: jobPriority,
-    jobId,
+  const added = await scrapeQueue.addJob(jobId, webScraperOptions, {
+    priority,
+    listenable,
+    ownerId: webScraperOptions.team_id ?? undefined,
+    groupId: webScraperOptions.crawl_id ?? undefined,
   });
+  observeJobEnqueued(jobId, webScraperOptions);
+  return added;
+}
+
+async function _addScrapeJobsToBullMQ(
+  jobs: Array<{
+    data: ScrapeJobData;
+    jobId: string;
+    priority: number;
+    listenable?: boolean;
+  }>,
+): Promise<Array<NuQJob<ScrapeJobData>>> {
+  for (const job of jobs) {
+    if (job.data && job.data.team_id) {
+      await pushConcurrencyLimitActiveJob(
+        job.data.team_id,
+        job.jobId,
+        60 * 1000,
+      ); // 60s default timeout
+
+      if (job.data.crawl_id) {
+        const sc = await getCrawl(job.data.crawl_id);
+        if (!sc || getCrawlerDelay(sc.crawlerOptions) || sc.maxConcurrency) {
+          await pushCrawlConcurrencyLimitActiveJob(
+            job.data.crawl_id,
+            job.jobId,
+            60 * 1000,
+          );
+        }
+      }
+    }
+  }
+
+  const added = await scrapeQueue.addJobs(
+    jobs.map(job => ({
+      id: job.jobId,
+      data: job.data,
+      options: {
+        priority: job.priority,
+        listenable: job.listenable ?? false,
+        ownerId: job.data.team_id ?? undefined,
+        groupId: job.data.crawl_id ?? undefined,
+      },
+    })),
+  );
+  for (const job of jobs) {
+    observeJobEnqueued(job.jobId, job.data);
+  }
+  return added;
+}
+
+async function addScrapeJobFdb(
+  webScraperOptions: ScrapeJobData,
+  jobId: string,
+  priority: number,
+  directToBullMQ: boolean,
+  listenable: boolean,
+): Promise<NuQJob<ScrapeJobData> | null> {
+  const { jobs, backloggedCount, teamLimit, backlogLimit } =
+    await fdbEnqueueScrapeJobs(
+      [
+        {
+          jobId,
+          data: webScraperOptions,
+          priority,
+          listenable,
+          backlogTimeoutMs: backlogTimeoutMs(webScraperOptions),
+        },
+      ],
+      webScraperOptions.team_id,
+      { bypassGate: directToBullMQ },
+    );
+
+  // FDB promotes backlogged jobs inside a transaction without loading job payloads,
+  // so enqueue time is the only point where RequestContext and kind are available.
+  observeJobEnqueued(jobId, webScraperOptions);
+
+  if (backloggedCount > 0) {
+    const limitedBy = backlogLimit ?? teamLimit;
+    if (limitedBy !== null) {
+      const exceededBacklog = await checkFdbBacklogExceeded(
+        webScraperOptions.team_id,
+        teamLimit,
+        isCrawlOrBatchScrape(webScraperOptions),
+      );
+      observeConcurrencyLimited(webScraperOptions, limitedBy, {
+        exceededBacklog,
+      });
+    }
+    // matches the PG contract: null = job waiting in the concurrency queue
+    return null;
+  }
+  return jobs[0];
+}
+
+const FDB_OPTIONAL_COUNT_TIMEOUT_MS = 500;
+
+async function checkFdbBacklogExceeded(
+  teamId: string,
+  teamLimit: number | null,
+  crawlOrBatch: boolean,
+): Promise<boolean> {
+  if (teamLimit === null || crawlOrBatch) {
+    return false;
+  }
+  try {
+    if (!(await nuqFdbHealthCheck(FDB_OPTIONAL_COUNT_TIMEOUT_MS))) {
+      return false;
+    }
+    const pending = await withFdbTimeout(
+      scrapeQueueFdb.getTeamPendingCount(teamId),
+      FDB_OPTIONAL_COUNT_TIMEOUT_MS,
+    );
+    return pending > teamLimit;
+  } catch (error: unknown) {
+    _logger.warn("Failed to check FDB concurrency backlog", { error });
+    return false;
+  }
 }
 
 async function addScrapeJobRaw(
-  webScraperOptions: WebScraperOptions,
-  options: any,
+  webScraperOptions: ScrapeJobData,
   jobId: string,
-  jobPriority: number,
+  priority: number = 0,
   directToBullMQ: boolean = false,
-): Promise<Job | null> {
+  listenable: boolean = false,
+): Promise<NuQJob<ScrapeJobData> | null> {
+  if ((await resolveJobBackend(webScraperOptions)) === "fdb") {
+    return addScrapeJobFdb(
+      webScraperOptions,
+      jobId,
+      priority,
+      directToBullMQ,
+      listenable,
+    );
+  }
+
   let concurrencyLimited: "yes" | "yes-crawl" | "no" | null = null;
-  let currentActiveConcurrency = 0;
-  let maxConcurrency = 0;
+  let currentActiveConcurrency: number | null = null;
+  let maxConcurrency: number | null = null;
+  let currentCrawlConcurrency: number | null = null;
+  let maxCrawlConcurrency: number | null = null;
 
   if (directToBullMQ) {
     concurrencyLimited = "no";
   } else {
     if (webScraperOptions.crawl_id) {
       const crawl = await getCrawl(webScraperOptions.crawl_id);
+      if (!crawl) {
+        recordCrawlStateMissing("gate", webScraperOptions.crawl_id, _logger, {
+          teamId: webScraperOptions.team_id,
+          jobId,
+        });
+      }
       const concurrencyLimit = !crawl
-        ? null
-        : crawl.crawlerOptions?.delay === undefined &&
+        ? 1
+        : getCrawlerDelay(crawl.crawlerOptions) === undefined &&
             crawl.maxConcurrency === undefined
           ? null
           : (crawl.maxConcurrency ?? 1);
 
       if (concurrencyLimit !== null) {
-        const crawlConcurrency = (
+        maxCrawlConcurrency = concurrencyLimit;
+        currentCrawlConcurrency = (
           await getCrawlConcurrencyLimitActiveJobs(webScraperOptions.crawl_id)
         ).length;
-        const freeSlots = Math.max(concurrencyLimit - crawlConcurrency, 0);
+        const freeSlots = Math.max(
+          concurrencyLimit - currentCrawlConcurrency,
+          0,
+        );
         if (freeSlots === 0) {
           concurrencyLimited = "yes-crawl";
         }
       }
     }
 
+    const ctx = jobContext(webScraperOptions);
+    maxConcurrency = await currentLimits().concurrency(
+      ctx.concurrencyLimit !== undefined
+        ? { ...ctx, concurrencyLimit: undefined }
+        : ctx,
+    );
+
     if (concurrencyLimited === null) {
-      const now = Date.now();
-      const maxConcurrency =
-        (
-          await getACUCTeam(
-            webScraperOptions.team_id,
-            false,
-            true,
-            webScraperOptions.is_extract
-              ? RateLimiterMode.Extract
-              : RateLimiterMode.Crawl,
-          )
-        )?.concurrency ?? 2;
-      await cleanOldConcurrencyLimitEntries(webScraperOptions.team_id, now);
-      const currentActiveConcurrency = (
-        await getConcurrencyLimitActiveJobs(webScraperOptions.team_id, now)
-      ).length;
-      concurrencyLimited =
-        currentActiveConcurrency >= maxConcurrency ? "yes" : "no";
+      if (maxConcurrency === null) {
+        concurrencyLimited = "no";
+      } else {
+        const now = Date.now();
+        await cleanOldConcurrencyLimitEntries(webScraperOptions.team_id, now);
+        currentActiveConcurrency = (
+          await getConcurrencyLimitActiveJobs(webScraperOptions.team_id, now)
+        ).length;
+        concurrencyLimited =
+          currentActiveConcurrency >= maxConcurrency ? "yes" : "no";
+      }
     }
   }
 
   if (concurrencyLimited === "yes" || concurrencyLimited === "yes-crawl") {
-    if (concurrencyLimited === "yes") {
-      // Detect if they hit their concurrent limit
-      // If above by 2x, send them an email
-      // No need to 2x as if there are more than the max concurrency in the concurrency queue, it is already 2x
-      const concurrencyQueueJobs = await getConcurrencyQueueJobsCount(
-        webScraperOptions.team_id,
-      );
-      if (concurrencyQueueJobs > maxConcurrency) {
-        // logger.info("Concurrency limited 2x (single) - ", "Concurrency queue jobs: ", concurrencyQueueJobs, "Max concurrency: ", maxConcurrency, "Team ID: ", webScraperOptions.team_id);
+    const concurrencyQueueJobs = await getConcurrencyQueueJobsCount(
+      webScraperOptions.team_id,
+    );
 
-        // Only send notification if it's not a crawl or batch scrape
-        const shouldSendNotification =
-          await shouldSendConcurrencyLimitNotification(
-            webScraperOptions.team_id,
-          );
-        if (shouldSendNotification) {
-          sendNotificationWithCustomDays(
-            webScraperOptions.team_id,
-            NotificationType.CONCURRENCY_LIMIT_REACHED,
-            15,
-            false,
-            true,
-          ).catch(error => {
-            _logger.error(
-              "Error sending notification (concurrency limit reached)",
-              { error },
-            );
-          });
-        }
+    if (maxConcurrency !== null) {
+      const queueLimit = getTeamQueueLimit(maxConcurrency);
+      if (concurrencyQueueJobs >= queueLimit) {
+        throw new QueueFullError(concurrencyQueueJobs, queueLimit);
       }
     }
+
+    if (currentActiveConcurrency === null) {
+      const now = Date.now();
+      await cleanOldConcurrencyLimitEntries(webScraperOptions.team_id, now);
+      currentActiveConcurrency = (
+        await getConcurrencyLimitActiveJobs(webScraperOptions.team_id, now)
+      ).length;
+    }
+
+    _logger.info("Adding scrape job to concurrency queue", {
+      teamId: webScraperOptions.team_id,
+      concurrencyLimitReason:
+        concurrencyLimited === "yes-crawl" ? "crawl" : "team",
+      maxConcurrency,
+      currentConcurrency: currentActiveConcurrency,
+      crawlId: webScraperOptions.crawl_id,
+      maxCrawlConcurrency,
+      currentCrawlConcurrency,
+      jobId,
+    });
 
     webScraperOptions.concurrencyLimited = true;
 
     await _addScrapeJobToConcurrencyQueue(
       webScraperOptions,
-      options,
       jobId,
-      jobPriority,
+      priority,
+      listenable,
     );
+    if (concurrencyLimited === "yes" && maxConcurrency !== null) {
+      observeConcurrencyLimited(webScraperOptions, maxConcurrency, {
+        exceededBacklog: concurrencyQueueJobs > maxConcurrency,
+      });
+    } else if (
+      concurrencyLimited === "yes-crawl" &&
+      maxCrawlConcurrency !== null
+    ) {
+      observeConcurrencyLimited(webScraperOptions, maxCrawlConcurrency);
+    }
     return null;
   } else {
-    return await _addScrapeJobToBullMQ(
+    return await _addScrapeJobToBullMQPg(
       webScraperOptions,
-      options,
       jobId,
-      jobPriority,
+      priority,
+      listenable,
     );
   }
 }
 
 export async function addScrapeJob(
-  webScraperOptions: WebScraperOptions,
-  options: any = {},
-  jobId: string = uuidv4(),
-  jobPriority: number = 10,
+  webScraperOptions: ScrapeJobData,
+  jobId: string = uuidv7(),
+  priority: number = 0,
   directToBullMQ: boolean = false,
-): Promise<Job | null> {
+  listenable: boolean = false,
+): Promise<NuQJob<ScrapeJobData> | null> {
+  // Capture trace context to propagate to worker
+  const traceContext = serializeTraceContext();
+  const optionsWithTrace: ScrapeJobData = {
+    ...webScraperOptions,
+    traceContext,
+  };
+
   return await addScrapeJobRaw(
-    webScraperOptions,
-    options,
+    optionsWithTrace,
     jobId,
-    jobPriority,
+    priority,
     directToBullMQ,
+    listenable,
   );
 }
 
 export async function addScrapeJobs(
-  jobs: {
-    data: WebScraperOptions;
-    opts: {
-      jobId: string;
-      priority: number;
-    };
-  }[],
+  jobs: Array<{
+    jobId: string;
+    data: ScrapeJobData;
+    priority: number;
+    listenable?: boolean;
+  }>,
 ) {
-  if (jobs.length === 0) return true;
+  if (jobs.length === 0) {
+    return true;
+  }
+
+  // Capture trace context for all jobs
+  const traceContext = serializeTraceContext();
 
   const jobsByTeam = new Map<
     string,
-    {
-      data: WebScraperOptions;
-      opts: {
-        jobId: string;
-        priority: number;
-      };
-    }[]
+    Array<{
+      jobId: string;
+      data: ScrapeJobData;
+      priority: number;
+      listenable?: boolean;
+    }>
   >();
 
   for (const job of jobs) {
-    if (!jobsByTeam.has(job.data.team_id)) {
-      jobsByTeam.set(job.data.team_id, []);
+    let teamList = jobsByTeam.get(job.data.team_id);
+    if (!teamList) {
+      teamList = [];
+      jobsByTeam.set(job.data.team_id, teamList);
     }
-    jobsByTeam.get(job.data.team_id)!.push(job);
+    teamList.push(job);
   }
 
-  for (const [teamId, teamJobs] of jobsByTeam) {
-    // == Buckets for jobs ==
-    let jobsForcedToCQ: {
-      data: WebScraperOptions;
-      opts: {
-        jobId: string;
-        priority: number;
-      };
-    }[] = [];
+  for (const [teamId, allTeamJobs] of jobsByTeam) {
+    // jobs can split across backends mid-migration (old crawls drain on PG
+    // while the team's new crawls run on FDB); partition by job backend
+    const backendByJob = new Map<string, "pg" | "fdb">();
+    const backendByCrawl = new Map<string, "pg" | "fdb">();
+    for (const job of allTeamJobs) {
+      const crawlId = job.data.crawl_id;
+      if (crawlId) {
+        const cachedBackend = backendByCrawl.get(crawlId);
+        if (cachedBackend !== undefined) {
+          backendByJob.set(job.jobId, cachedBackend);
+          continue;
+        }
+      }
+      const backend = await resolveJobBackend(job.data);
+      backendByJob.set(job.jobId, backend);
+      if (crawlId) {
+        backendByCrawl.set(crawlId, backend);
+      }
+    }
 
-    let jobsPotentiallyInCQ: {
-      data: WebScraperOptions;
-      opts: {
-        jobId: string;
-        priority: number;
-      };
-    }[] = [];
+    const fdbJobs = allTeamJobs.filter(
+      j => backendByJob.get(j.jobId) === "fdb",
+    );
+    if (fdbJobs.length > 0) {
+      const {
+        jobs: enqueuedFdbJobs,
+        backloggedCount,
+        teamLimit,
+        backlogLimit,
+      } = await fdbEnqueueScrapeJobs(
+        fdbJobs.map(job => ({
+          jobId: job.jobId,
+          data: { ...job.data, traceContext },
+          priority: job.priority,
+          listenable: job.listenable,
+          backlogTimeoutMs: backlogTimeoutMs(job.data),
+        })),
+        teamId,
+      );
+      // FDB promotes backlogged jobs inside a transaction without loading job payloads,
+      // so enqueue time is the only point where RequestContext and kind are available.
+      for (const job of fdbJobs) {
+        observeJobEnqueued(job.jobId, { ...job.data, traceContext });
+      }
+      if (backloggedCount > 0) {
+        const limitedBy = backlogLimit ?? teamLimit;
+        if (limitedBy !== null) {
+          const backloggedIdx = enqueuedFdbJobs?.findIndex(
+            j => j.status === "backlog",
+          );
+          const sample =
+            backloggedIdx !== undefined && backloggedIdx >= 0
+              ? fdbJobs[backloggedIdx]
+              : fdbJobs[0];
+          const exceededBacklog = await checkFdbBacklogExceeded(
+            teamId,
+            teamLimit,
+            isCrawlOrBatchScrape(fdbJobs[0].data),
+          );
+          observeConcurrencyLimited(
+            { ...sample.data, traceContext },
+            limitedBy,
+            { exceededBacklog },
+          );
+        }
+      }
+    }
+
+    const teamJobs = allTeamJobs.filter(
+      j => backendByJob.get(j.jobId) === "pg",
+    );
+    if (teamJobs.length === 0) {
+      continue;
+    }
+    // == Buckets for jobs ==
+    const jobsForcedToCQ: Array<{
+      data: ScrapeJobData;
+      jobId: string;
+      priority: number;
+      listenable?: boolean;
+    }> = [];
+
+    const jobsPotentiallyInCQ: Array<{
+      data: ScrapeJobData;
+      jobId: string;
+      priority: number;
+      listenable?: boolean;
+    }> = [];
 
     // == Select jobs by crawl ID ==
     const jobsByCrawlID = new Map<
       string,
-      {
-        data: WebScraperOptions;
-        opts: {
-          jobId: string;
-          priority: number;
-        };
-      }[]
-    >();
-
-    const jobsWithoutCrawlID: {
-      data: WebScraperOptions;
-      opts: {
+      Array<{
+        data: ScrapeJobData;
         jobId: string;
         priority: number;
-      };
-    }[] = [];
+        listenable?: boolean;
+      }>
+    >();
+
+    const jobsWithoutCrawlID: Array<{
+      data: ScrapeJobData;
+      jobId: string;
+      priority: number;
+      listenable?: boolean;
+    }> = [];
+    const crawlConcurrencyLimits: Array<{
+      crawlId: string;
+      maxCrawlConcurrency: number;
+      currentCrawlConcurrency: number;
+      jobsCount: number;
+    }> = [];
 
     for (const job of teamJobs) {
       if (job.data.crawl_id) {
-        if (!jobsByCrawlID.has(job.data.crawl_id)) {
-          jobsByCrawlID.set(job.data.crawl_id, []);
+        let crawlList = jobsByCrawlID.get(job.data.crawl_id);
+        if (!crawlList) {
+          crawlList = [];
+          jobsByCrawlID.set(job.data.crawl_id, crawlList);
         }
-        jobsByCrawlID.get(job.data.crawl_id)!.push(job);
+        crawlList.push(job);
       } else {
         jobsWithoutCrawlID.push(job);
       }
@@ -302,9 +722,15 @@ export async function addScrapeJobs(
     // == Select jobs by crawl ID ==
     for (const [crawlID, crawlJobs] of jobsByCrawlID) {
       const crawl = await getCrawl(crawlID);
+      if (!crawl) {
+        recordCrawlStateMissing("gate", crawlID, _logger, {
+          teamId,
+          jobCount: crawlJobs.length,
+        });
+      }
       const concurrencyLimit = !crawl
-        ? null
-        : crawl.crawlerOptions?.delay === undefined &&
+        ? 1
+        : getCrawlerDelay(crawl.crawlerOptions) === undefined &&
             crawl.maxConcurrency === undefined
           ? null
           : (crawl.maxConcurrency ?? 1);
@@ -313,169 +739,226 @@ export async function addScrapeJobs(
         // All jobs may be in the CQ depending on the global team concurrency limit
         jobsPotentiallyInCQ.push(...crawlJobs);
       } else {
-        const crawlConcurrency = (
+        const currentCrawlConcurrency = (
           await getCrawlConcurrencyLimitActiveJobs(crawlID)
         ).length;
-        const freeSlots = Math.max(concurrencyLimit - crawlConcurrency, 0);
+        const freeSlots = Math.max(
+          concurrencyLimit - currentCrawlConcurrency,
+          0,
+        );
+        const crawlLimitedJobs = crawlJobs.slice(freeSlots);
 
         // The first n jobs may be in the CQ depending on the global team concurrency limit
         jobsPotentiallyInCQ.push(...crawlJobs.slice(0, freeSlots));
 
         // Every job after that must be in the CQ, as the crawl concurrency limit has been reached
-        jobsForcedToCQ.push(...crawlJobs.slice(freeSlots));
+        jobsForcedToCQ.push(...crawlLimitedJobs);
+
+        if (crawlLimitedJobs.length > 0) {
+          crawlConcurrencyLimits.push({
+            crawlId: crawlID,
+            maxCrawlConcurrency: concurrencyLimit,
+            currentCrawlConcurrency,
+            jobsCount: crawlLimitedJobs.length,
+          });
+        }
       }
     }
 
     // All jobs without a crawl ID may be in the CQ depending on the global team concurrency limit
     jobsPotentiallyInCQ.push(...jobsWithoutCrawlID);
 
-    const now = Date.now();
+    const firstCtx = teamJobs.length > 0 ? jobContext(teamJobs[0].data) : null;
+    const liveFirstCtx =
+      firstCtx && firstCtx.concurrencyLimit !== undefined
+        ? { ...firstCtx, concurrencyLimit: undefined }
+        : firstCtx;
     const maxConcurrency =
-      (
-        await getACUCTeam(
-          teamId,
-          false,
-          true,
-          jobs[0].data.from_extract
-            ? RateLimiterMode.Extract
-            : RateLimiterMode.Crawl,
-        )
-      )?.concurrency ?? 2;
-    await cleanOldConcurrencyLimitEntries(teamId, now);
+      liveFirstCtx && liveFirstCtx.teamId === teamId
+        ? await currentLimits().concurrency(liveFirstCtx)
+        : await currentLimits().teamConcurrency(teamId);
 
-    const currentActiveConcurrency = (
-      await getConcurrencyLimitActiveJobs(teamId, now)
-    ).length;
+    let addToBull: typeof jobsPotentiallyInCQ;
+    let addToCQ: typeof jobsPotentiallyInCQ;
+    let currentActiveConcurrency: number | null = null;
+    let countCanBeDirectlyAdded = 0;
 
-    const countCanBeDirectlyAdded = Math.max(
-      maxConcurrency - currentActiveConcurrency,
-      0,
-    );
+    if (maxConcurrency === null) {
+      addToBull = jobsPotentiallyInCQ;
+      addToCQ = jobsForcedToCQ;
+    } else {
+      const now = Date.now();
+      await cleanOldConcurrencyLimitEntries(teamId, now);
 
-    const addToBull = jobsPotentiallyInCQ.slice(0, countCanBeDirectlyAdded);
-    const addToCQ = jobsPotentiallyInCQ
-      .slice(countCanBeDirectlyAdded)
-      .concat(jobsForcedToCQ);
+      currentActiveConcurrency = (
+        await getConcurrencyLimitActiveJobs(teamId, now)
+      ).length;
 
-    // equals 2x the max concurrency
-    if (jobsPotentiallyInCQ.length - countCanBeDirectlyAdded > maxConcurrency) {
-      // logger.info(`Concurrency limited 2x (multiple) - Concurrency queue jobs: ${addToCQ.length} Max concurrency: ${maxConcurrency} Team ID: ${jobs[0].data.team_id}`);
-      // Only send notification if it's not a crawl or batch scrape
-      if (!isCrawlOrBatchScrape(jobs[0].data)) {
-        const shouldSendNotification =
-          await shouldSendConcurrencyLimitNotification(jobs[0].data.team_id);
-        if (shouldSendNotification) {
-          sendNotificationWithCustomDays(
-            jobs[0].data.team_id,
-            NotificationType.CONCURRENCY_LIMIT_REACHED,
-            15,
-            false,
-            true,
-          ).catch(error => {
-            _logger.error(
-              "Error sending notification (concurrency limit reached)",
-              { error },
-            );
-          });
+      countCanBeDirectlyAdded = Math.max(
+        maxConcurrency - currentActiveConcurrency,
+        0,
+      );
+
+      addToBull = jobsPotentiallyInCQ.slice(0, countCanBeDirectlyAdded);
+      addToCQ = jobsPotentiallyInCQ
+        .slice(countCanBeDirectlyAdded)
+        .concat(jobsForcedToCQ);
+
+      if (addToCQ.length > 0) {
+        const currentQueueSize = await getConcurrencyQueueJobsCount(teamId);
+        const queueLimit = getTeamQueueLimit(maxConcurrency);
+        if (currentQueueSize + addToCQ.length > queueLimit) {
+          throw new QueueFullError(currentQueueSize, queueLimit);
         }
       }
     }
 
-    await Promise.all(
-      addToCQ.map(async job => {
-        const size = JSON.stringify(job.data).length;
-        await _addScrapeJobToConcurrencyQueue(
-          job.data,
-          job.opts,
-          job.opts.jobId,
-          job.opts.priority,
-        );
-      }),
-    );
+    if (addToCQ.length > 0) {
+      const crawlConcurrencyLimitedJobs = crawlConcurrencyLimits.reduce(
+        (sum, x) => sum + x.jobsCount,
+        0,
+      );
+      const teamConcurrencyLimitedJobs = Math.max(
+        addToCQ.length - crawlConcurrencyLimitedJobs,
+        0,
+      );
 
-    await Promise.all(
-      addToBull.map(async job => {
-        const size = JSON.stringify(job.data).length;
-        await _addScrapeJobToBullMQ(
-          job.data,
-          job.opts,
-          job.opts.jobId,
-          job.opts.priority,
+      if (currentActiveConcurrency === null) {
+        const now = Date.now();
+        await cleanOldConcurrencyLimitEntries(teamId, now);
+        currentActiveConcurrency = (
+          await getConcurrencyLimitActiveJobs(teamId, now)
+        ).length;
+      }
+
+      _logger.info("Adding scrape jobs to concurrency queue", {
+        teamId,
+        concurrencyLimitReason:
+          teamConcurrencyLimitedJobs > 0 && crawlConcurrencyLimitedJobs > 0
+            ? "team-and-crawl"
+            : crawlConcurrencyLimitedJobs > 0
+              ? "crawl"
+              : "team",
+        maxConcurrency,
+        currentConcurrency: currentActiveConcurrency,
+        jobsCount: addToCQ.length,
+        teamConcurrencyLimitedJobs,
+        crawlConcurrencyLimitedJobs,
+        crawlConcurrencyLimits,
+      });
+    }
+
+    await _addScrapeJobsToConcurrencyQueue(
+      addToCQ.map(job => ({
+        jobId: job.jobId,
+        data: { ...job.data, traceContext },
+        priority: job.priority,
+        listenable: job.listenable,
+      })),
+    );
+    if (
+      maxConcurrency !== null &&
+      jobsPotentiallyInCQ.length > countCanBeDirectlyAdded
+    ) {
+      observeConcurrencyLimited(
+        { ...jobsPotentiallyInCQ[countCanBeDirectlyAdded].data, traceContext },
+        maxConcurrency,
+        {
+          exceededBacklog:
+            jobsPotentiallyInCQ.length - countCanBeDirectlyAdded >
+            maxConcurrency,
+        },
+      );
+    }
+    for (const crawlLimit of crawlConcurrencyLimits) {
+      const crawlSample = jobsForcedToCQ.find(
+        job => job.data.crawl_id === crawlLimit.crawlId,
+      );
+      if (crawlSample) {
+        observeConcurrencyLimited(
+          { ...crawlSample.data, traceContext },
+          crawlLimit.maxCrawlConcurrency,
         );
-      }),
+      }
+    }
+
+    await _addScrapeJobsToBullMQ(
+      addToBull.map(job => ({
+        jobId: job.jobId,
+        data: { ...job.data, traceContext },
+        priority: job.priority,
+        listenable: job.listenable,
+      })),
     );
   }
 }
 
 export async function waitForJob(
-  _job: Job | string,
+  job: NuQJob<ScrapeJobData> | string,
   timeout: number | null,
+  zeroDataRetention: boolean,
   logger: Logger = _logger,
 ): Promise<Document> {
-  const start = Date.now();
-  const queue = getScrapeQueue();
-  let job: Job | undefined =
-    typeof _job == "string" ? await queue.getJob(_job) : _job;
-  while (job === undefined) {
-    logger.debug("Waiting for job to be created");
-    await new Promise(resolve => setTimeout(resolve, 500));
-    job = await queue.getJob(_job as string);
-    if (Date.now() - start > (timeout ?? 180000)) {
-      throw new ScrapeJobTimeoutError(
-        "Scrape timed out while waiting in the concurrency limit queue",
-      );
-    }
-  }
-  let doc: Document;
+  const jobId = typeof job === "string" ? job : job.id;
+  const isConcurrencyLimited = !!(typeof job === "string");
+
+  let timeoutHandle: NodeJS.Timeout | null = null;
+  let doc: Document | null = null;
   try {
     doc = await Promise.race(
       [
-        job.waitUntilFinished(getScrapeQueueEvents(), timeout ?? 180000),
+        routedScrapeQueue.waitForJob<Document>(
+          jobId,
+          timeout !== null ? timeout + 100 : null,
+          logger,
+        ),
         timeout !== null
-          ? new Promise((resolve, reject) => {
-              setTimeout(
-                () => {
-                  reject(
-                    new ScrapeJobTimeoutError(
-                      "Scrape timed out" +
-                        (typeof _job === "string"
-                          ? " after waiting in the concurrency limit queue"
-                          : ""),
-                    ),
-                  );
-                },
-                Math.max(0, timeout - (Date.now() - start)),
-              );
+          ? new Promise<Document>((_resolve, reject) => {
+              timeoutHandle = setTimeout(() => {
+                reject(
+                  new ScrapeJobTimeoutError(
+                    "Scrape timed out" +
+                      (isConcurrencyLimited
+                        ? " after waiting in the concurrency limit queue"
+                        : ""),
+                  ),
+                );
+              }, timeout);
             })
           : null,
       ].filter(x => x !== null),
     );
-  } catch (e) {
-    if (e instanceof TransportableError) {
-      throw e;
-    } else if (e instanceof Error) {
-      const x = deserializeTransportableError(e.message);
+  } catch (error) {
+    if (isTransportableError(error)) {
+      throw error;
+    } else if (error instanceof Error) {
+      const x = deserializeTransportableError(error.message);
       if (x) {
         throw x;
       } else {
-        throw e;
+        throw error;
       }
     } else {
-      throw e;
+      throw error;
+    }
+  } finally {
+    if (timeoutHandle) {
+      clearTimeout(timeoutHandle);
     }
   }
+
   logger.debug("Got job");
 
   if (!doc) {
-    const docs = await getJobFromGCS(job.id!);
-    logger.debug("Got job from GCS");
-    if (!docs || docs.length === 0) {
-      throw new Error("Job not found in GCS");
+    const stored = await service.modules.jobStore.read(jobId, "scrape");
+    logger.debug("Got job from job store");
+    if (!stored?.document) {
+      throw new Error("Job result not found in job store");
     }
-    doc = docs[0];
+    doc = stored.document;
 
-    if (job.data?.internalOptions?.zeroDataRetention) {
-      await removeJobFromGCS(job.id!);
+    if (zeroDataRetention) {
+      await service.modules.jobStore.remove(jobId, "scrape");
     }
   }
 

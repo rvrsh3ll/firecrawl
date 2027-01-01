@@ -1,4 +1,4 @@
-import { FormatObject } from "../controllers/v2/types";
+import type { FormatObject } from "../controllers/v2/types";
 
 /**
  * Checks if a format of a specific type exists in the formats array.
@@ -11,72 +11,58 @@ import { FormatObject } from "../controllers/v2/types";
  * @param type - The format type to search for
  * @returns The format object if found, undefined otherwise
  */
-export function hasFormatOfType<T extends FormatObject["type"]>(
-  formats: FormatObject[] | undefined,
+export function hasFormatOfType<
+  F extends { type: string } = FormatObject,
+  T extends F["type"] = F["type"],
+>(
+  formats: ReadonlyArray<F> | undefined,
   type: T,
-): Extract<FormatObject, { type: T }> | undefined {
+):
+  | (F extends { type: infer FT extends string }
+      ? T extends FT
+        ? F
+        : never
+      : never)
+  | undefined {
   if (!formats) {
     return undefined;
   }
 
-  const found = formats.find(f => f.type === type);
-  return found as Extract<FormatObject, { type: T }> | undefined;
+  return formats.find(
+    (
+      f,
+    ): f is F extends { type: infer FT extends string }
+      ? T extends FT
+        ? F
+        : never
+      : never => f.type === type,
+  );
 }
 
 /**
- * Checks if any of the specified format types exist in the formats array.
- * Returns true if at least one of the types is found.
+ * Checks if a format of a specific type exists in a formats array.
+ * Works with both v1-style string arrays and v2-style object arrays.
  *
- * @param formats - Array of format objects
- * @param types - Array of format types to search for
- * @returns true if any of the types are found, false otherwise
+ * @param formats - Array of format strings or objects
+ * @param type - The format type to check for
+ * @returns true if the format exists, false otherwise
+ *
+ * @example
+ * // v2 style (object array)
+ * includesFormat([{ type: "markdown" }, { type: "html" }], "markdown") // true
+ *
+ * // v1 style (string array)
+ * includesFormat(["markdown", "html"], "markdown") // true
  */
-export function hasAnyFormatOfTypes(
-  formats: FormatObject[] | undefined,
-  types: FormatObject["type"][],
+export function includesFormat(
+  formats: Array<string | FormatObject> | undefined,
+  type: string,
 ): boolean {
   if (!formats) {
     return false;
   }
 
-  return formats.some(f => types.includes(f.type));
-}
-
-/**
- * Gets all format objects of a specific type from the formats array.
- * This is useful when multiple formats of the same type might exist.
- *
- * @param formats - Array of format objects
- * @param type - The format type to filter by
- * @returns Array of format objects matching the type
- */
-export function getFormatsOfType<T extends FormatObject["type"]>(
-  formats: FormatObject[] | undefined,
-  type: T,
-): Extract<FormatObject, { type: T }>[] {
-  if (!formats) {
-    return [];
-  }
-
-  return formats.filter(f => f.type === type) as Extract<
-    FormatObject,
-    { type: T }
-  >[];
-}
-
-/**
- * Extracts just the format types from an array of format objects.
- * Useful for checking which formats are present without their options.
- *
- * @param formats - Array of format objects
- * @returns Array of format type strings
- */
-export function getFormatTypes(
-  formats: FormatObject[] | undefined,
-): FormatObject["type"][] {
-  if (!formats) {
-    return [];
-  }
-
-  return formats.map(f => f.type);
+  return formats.some(f =>
+    typeof f === "string" ? f === type : f.type === type,
+  );
 }

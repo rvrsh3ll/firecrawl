@@ -1,204 +1,217 @@
 import undici from "undici";
-import { createHmac } from "crypto";
-import { logger as _logger, logger } from "../../lib/logger";
+import { createHmac, randomUUID } from "node:crypto";
+import type { Logger } from "winston";
+import { config } from "../../config";
+import { logger as _logger } from "../../lib/logger";
 import {
-  getSecureDispatcher,
+  getSecureDispatcherNoCookies,
   isIPPrivate,
 } from "../../scraper/scrapeURL/engines/utils/safeFetch";
-import { WebhookConfig, WebhookEvent, WebhookEventDataMap } from "./types";
-import { redisEvictConnection } from "../redis";
-import { supabase_service } from "../supabase";
+import { service } from "../../service";
+import type {
+  WebhookContext,
+  WebhookDelivery,
+  WebhookResponse,
+} from "../../service";
+import type { WebhookConfig, WebhookEvent, WebhookEventDataMap } from "./types";
 
-const WEBHOOK_INSERT_QUEUE_KEY = "webhook-insert-queue";
-const WEBHOOK_INSERT_BATCH_SIZE = 1000;
+type WebhookSendResult = {
+  attempted: boolean;
+  delivered?: boolean;
+  queued?: boolean;
+  skipped?: boolean;
+  statusCode?: number;
+};
+
+export function webhookEventMatchesFilter(
+  configuredEvents: Array<string> | undefined,
+  event: WebhookEvent,
+): boolean {
+  if (!configuredEvents?.length) {
+    return true;
+  }
+
+  const legacySubType = event.split(".")[1];
+  const namespaceSuffix = event.split(".").slice(1).join(".");
+  return (
+    configuredEvents.includes(event) ||
+    configuredEvents.includes(legacySubType) ||
+    configuredEvents.includes(namespaceSuffix)
+  );
+}
+
+type WebhookSenderContext = {
+  teamId: string;
+  jobId: string;
+  v0: boolean;
+  zeroDataRetention?: boolean;
+};
+
+type WebhookPayload = {
+  success: boolean;
+  type: WebhookEvent;
+  id?: string;
+  jobId?: string;
+  webhookId: string;
+  data: unknown;
+  error?: string;
+  metadata?: Record<string, string>;
+};
 
 export class WebhookSender {
   private config: WebhookConfig;
   private secret?: string;
-  private context: { teamId: string; jobId: string; v0: boolean };
-  private logger: any;
+  private context: WebhookSenderContext;
+  private logger: Logger;
 
   constructor(
     config: WebhookConfig,
     secret: string | undefined,
-    context: { teamId: string; jobId: string; v0: boolean },
+    context: WebhookSenderContext,
   ) {
     this.config = config;
     this.secret = secret;
     this.context = context;
-    this.logger = _logger.child({
+    const logger = _logger.child({
       module: "webhook-sender",
       teamId: context.teamId,
       jobId: context.jobId,
       isV0: context.v0,
     });
+    this.logger = context.zeroDataRetention
+      ? logger.child({ zeroDataRetention: true })
+      : logger;
   }
 
   async send<T extends WebhookEvent>(
     event: T,
     data: WebhookEventDataMap[T],
-  ): Promise<void> {
-    if (!this.shouldSendEvent(event)) return;
-
-    const payload = {
-      success: data.success,
-      type: event,
-      [this.context.v0 ? "jobId" : "id"]: this.context.jobId,
-      data: "data" in data ? data.data : [],
-      error: "error" in data ? data.error : undefined,
-      metadata: this.config.metadata || undefined,
-    };
-
-    const delivery = this.deliver(payload, data.scrapeId);
-
-    if (data.awaitWebhook) {
-      await delivery;
-    } else {
-      delivery.catch(() => {});
+  ): Promise<WebhookSendResult> {
+    if (!this.shouldSendEvent(event)) {
+      return { attempted: false, skipped: true };
     }
+
+    const eventData: WebhookEventDataMap[WebhookEvent] = data;
+    const payload: WebhookPayload = this.context.v0
+      ? {
+          success: eventData.success,
+          type: event,
+          jobId: this.context.jobId,
+          webhookId: randomUUID(), // Unique ID for this webhook delivery (used for e.g. retries)
+          data: "data" in eventData ? eventData.data : [],
+          error: "error" in eventData ? eventData.error : undefined,
+          metadata: this.config.metadata || undefined,
+        }
+      : {
+          success: eventData.success,
+          type: event,
+          id: this.context.jobId,
+          webhookId: randomUUID(), // Unique ID for this webhook delivery (used for e.g. retries)
+          data: "data" in eventData ? eventData.data : [],
+          error: "error" in eventData ? eventData.error : undefined,
+          metadata: this.config.metadata || undefined,
+        };
+
+    const scrapeId = "scrapeId" in eventData ? eventData.scrapeId : undefined;
+    const delivery = this.deliver(payload, scrapeId);
+
+    if (eventData.awaitWebhook) {
+      return { attempted: true, ...(await delivery) };
+    }
+
+    delivery.catch(() => {});
+    return {
+      attempted: true,
+      delivered: false,
+    };
   }
 
   private shouldSendEvent(event: WebhookEvent): boolean {
-    if (!this.config.events?.length) return true;
-    const subType = event.split(".")[1];
-    return this.config.events.includes(subType as any);
+    if (config.DISABLE_WEBHOOK_DELIVERY) {
+      return false;
+    }
+
+    return webhookEventMatchesFilter(this.config.events, event);
   }
 
-  private async deliver(payload: any, scrapeId?: string): Promise<void> {
+  private async deliver(
+    payload: WebhookPayload,
+    scrapeId?: string,
+  ): Promise<Omit<WebhookSendResult, "attempted">> {
     const webhookHost = new URL(this.config.url).hostname;
-    if (isIPPrivate(webhookHost)) {
+    if (isIPPrivate(webhookHost) && config.ALLOW_LOCAL_WEBHOOKS !== true) {
       this.logger.warn("Aborting webhook call to private IP address", {
-        webhookUrl: this.config.url,
+        webhookHost,
       });
-      return;
+      return { delivered: false, skipped: true };
     }
 
-    const payloadString = JSON.stringify(payload);
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      ...this.config.headers,
+    const timeoutMs = this.context.v0 ? 30_000 : 10_000;
+    const ctx: WebhookContext = {
+      teamId: this.context.teamId,
+      zeroDataRetention: Boolean(this.context.zeroDataRetention),
+    };
+    const delivery: WebhookDelivery = {
+      url: this.config.url,
+      event: payload.type,
+      payload,
+      headers: this.config.headers,
+      jobId: this.context.jobId,
+      scrapeId,
+      timeoutMs,
     };
 
-    if (this.secret) {
-      const hmac = createHmac("sha256", this.secret);
-      hmac.update(payloadString);
-      headers["X-Firecrawl-Signature"] = `sha256=${hmac.digest("hex")}`;
-    }
+    const send = async (): Promise<WebhookResponse> => {
+      const payloadString = JSON.stringify(payload);
+      const headers = {
+        "Content-Type": "application/json",
+        ...this.config.headers,
+      };
 
-    try {
-      const res = await undici.fetch(this.config.url, {
-        method: "POST",
-        headers,
-        body: payloadString,
-        dispatcher: getSecureDispatcher(),
-        signal: AbortSignal.timeout(this.context.v0 ? 30000 : 10000),
-      });
-
-      await logWebhook({
-        success: res.status >= 200 && res.status < 300,
-        teamId: this.context.teamId,
-        crawlId: this.context.jobId, // this is legacy naming, we should rename it to jobId at some point
-        scrapeId,
-        url: this.config.url,
-        event: payload.type,
-        statusCode: res.status,
-      });
-
-      if (!res.ok) {
-        throw new Error(`Unexpected response status: ${res.status}`);
+      if (this.secret) {
+        const hmac = createHmac("sha256", this.secret);
+        hmac.update(payloadString);
+        headers["X-Firecrawl-Signature"] = `sha256=${hmac.digest("hex")}`;
       }
-    } catch (error) {
-      this.logger.error("Failed to send webhook", {
-        error,
-        webhookUrl: this.config.url,
-      });
 
-      await logWebhook({
-        success: false,
-        teamId: this.context.teamId,
-        crawlId: this.context.jobId, // same as above
-        scrapeId,
-        url: this.config.url,
-        event: payload.type,
-        error:
-          error instanceof Error
-            ? error.message
-            : typeof error === "string"
-              ? error
-              : undefined,
-        statusCode:
-          typeof (error as any)?.status === "number"
-            ? (error as any).status
-            : undefined,
-      });
+      const abortController = new AbortController();
+      const timeoutHandle = setTimeout(() => {
+        abortController.abort();
+      }, timeoutMs);
 
-      throw error;
-    }
+      try {
+        const res = await undici.fetch(this.config.url, {
+          method: "POST",
+          headers,
+          body: payloadString,
+          dispatcher: getSecureDispatcherNoCookies(),
+          signal: abortController.signal,
+        });
+
+        if (!res.ok) {
+          const error = new Error(
+            `Unexpected response status: ${res.status}`,
+          ) as Error & { status?: number };
+          error.status = res.status;
+          throw error;
+        }
+
+        return { ok: res.ok, status: res.status };
+      } catch (error: unknown) {
+        this.logger.error("Failed to send webhook", {
+          error,
+          webhookHost,
+        });
+        throw error;
+      } finally {
+        clearTimeout(timeoutHandle);
+      }
+    };
+
+    return service.modules.webhooks.deliver(ctx, delivery, send);
   }
 
   get metadata(): Record<string, string> {
     return this.config.metadata || {};
-  }
-}
-
-export async function getWebhookInsertQueueLength(): Promise<number> {
-  return (await redisEvictConnection.llen(WEBHOOK_INSERT_QUEUE_KEY)) ?? 0;
-}
-
-export async function processWebhookInsertJobs() {
-  const jobs =
-    (await redisEvictConnection.lpop(
-      WEBHOOK_INSERT_QUEUE_KEY,
-      WEBHOOK_INSERT_BATCH_SIZE,
-    )) ?? [];
-  if (jobs.length === 0) return;
-
-  const parsedJobs = jobs.map(x => JSON.parse(x));
-  _logger.info("Webhook inserter found jobs to insert", {
-    jobCount: parsedJobs.length,
-  });
-
-  try {
-    await supabase_service.from("webhook_logs").insert(parsedJobs);
-    _logger.info("Webhook inserter inserted jobs", {
-      jobCount: parsedJobs.length,
-    });
-  } catch (error) {
-    _logger.error("Webhook inserter failed to insert jobs", {
-      error,
-      jobCount: parsedJobs.length,
-    });
-  }
-}
-
-export async function logWebhook(data: {
-  success: boolean;
-  error?: string;
-  teamId: string;
-  crawlId: string;
-  scrapeId?: string;
-  url: string;
-  statusCode?: number;
-  event: WebhookEvent;
-}): Promise<void> {
-  try {
-    await redisEvictConnection.rpush(
-      WEBHOOK_INSERT_QUEUE_KEY,
-      JSON.stringify({
-        success: data.success,
-        error: data.error ?? null,
-        team_id: data.teamId,
-        crawl_id: data.crawlId,
-        scrape_id: data.scrapeId ?? null,
-        url: data.url,
-        status_code: data.statusCode ?? null,
-        event: data.event,
-      }),
-    );
-  } catch (error) {
-    logger.error("Error logging webhook", {
-      error,
-      teamId: data.teamId,
-    });
   }
 }

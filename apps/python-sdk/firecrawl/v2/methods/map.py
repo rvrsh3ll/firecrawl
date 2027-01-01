@@ -4,6 +4,7 @@ Mapping functionality for Firecrawl v2 API.
 
 from typing import Optional, Dict, Any
 from ..types import MapOptions, MapData, LinkResult
+from ..utils.agent_hints import agent_hint_metadata
 from ..utils import HttpClient, handle_response_error
 
 
@@ -23,7 +24,11 @@ def _prepare_map_request(url: str, options: Optional[MapOptions] = None) -> Dict
             data["search"] = options.search
         if options.include_subdomains is not None:
             data["includeSubdomains"] = options.include_subdomains
+        if options.ignore_query_parameters is not None:
+            data["ignoreQueryParameters"] = options.ignore_query_parameters
         if options.limit is not None:
+            if options.limit <= 0:
+                raise ValueError("Limit must be positive")
             data["limit"] = options.limit
         if options.timeout is not None:
             data["timeout"] = options.timeout
@@ -31,6 +36,12 @@ def _prepare_map_request(url: str, options: Optional[MapOptions] = None) -> Dict
             data["integration"] = options.integration.strip()
         if options.location is not None:
             data["location"] = options.location.model_dump(exclude_none=True)
+        if options.threat_protection is not None:
+            data["threatProtection"] = options.threat_protection.model_dump(
+                by_alias=True, exclude_none=True
+            )
+        if options.audit_metadata is not None:
+            data["auditMetadata"] = options.audit_metadata.model_dump()
         payload.update(data)
 
     return payload
@@ -47,7 +58,7 @@ def map(client: HttpClient, url: str, options: Optional[MapOptions] = None) -> M
 
     body = response.json()
     if not body.get("success"):
-        raise Exception(body.get("error", "Unknown error occurred"))
+        handle_response_error(response, "map")
 
     # shouldnt return inside data?
     # data = body.get("data", {})
@@ -77,5 +88,8 @@ def map(client: HttpClient, url: str, options: Optional[MapOptions] = None) -> M
         elif isinstance(item, str):
             result_links.append(LinkResult(url=item))
 
-    return MapData(links=result_links)
-
+    return MapData(
+        links=result_links,
+        sitemap_found=body.get("sitemapFound"),
+        **agent_hint_metadata(body),
+    )

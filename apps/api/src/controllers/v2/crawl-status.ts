@@ -1,5 +1,7 @@
-import { Response } from "express";
-import {
+import type { Response } from "express";
+import { z } from "zod";
+import type {
+  BaseScrapeOptions,
   CrawlStatusParams,
   CrawlStatusResponse,
   RequestWithAuth,
@@ -7,149 +9,279 @@ import {
 } from "./types";
 import {
   getCrawl,
+  getCrawlError,
   getCrawlExpiry,
-  getCrawlQualifiedJobCount,
-  getDoneJobsOrderedLength,
-  getDoneJobsOrderedUntil,
-  isCrawlKickoffFinished,
+  getLastDoneJobTimestamp,
+  getCrawlRobotsBlockedCount,
 } from "../../lib/crawl-redis";
-import { getScrapeQueue } from "../../services/queue-service";
-import {
-  supabaseGetJobById,
-  supabaseGetJobsById,
-} from "../../lib/supabase-jobs";
 import { configDotenv } from "dotenv";
-import type { Job, JobState, Queue } from "bullmq";
 import { logger } from "../../lib/logger";
-import { supabase_rr_service, supabase_service } from "../../services/supabase";
-import { getJobFromGCS } from "../../lib/gcs-jobs";
+import type { NuQJob, NuQJobStatus } from "../../services/worker/nuq-router";
+import { scrapeQueue, crawlGroup } from "../../services/worker/nuq-router";
+import type { ScrapeJobData } from "../../types";
+import { isBaseDomain, extractBaseDomain } from "../../lib/url-utils";
+import { storedZeroDataRetention } from "../../lib/request-context";
+import { safeParseLogged } from "../../lib/zod-log";
+import {
+  redisEvictConnection,
+  warnEvictReadFailure,
+  warnEvictWriteFailure,
+} from "../../services/redis";
+import { service } from "../../service";
+import type { StoredJob } from "../../service";
 configDotenv();
 
 export type PseudoJob<T> = {
   id: string;
-  getState(): Promise<JobState | "unknown"> | JobState | "unknown";
+  status: NuQJobStatus;
   returnvalue: T | null;
   timestamp: number;
   data: {
-    scrapeOptions: any;
+    scrapeOptions: BaseScrapeOptions | null;
     teamId?: string;
   };
   failedReason?: string;
 };
 
-export type DBJob = {
-  docs: any;
-  success: boolean;
-  page_options: any;
-  date_added: any;
-  message: string | null;
-  team_id: string;
-};
+interface CrawlStatusSummary {
+  status?: "completed" | "scraping" | "cancelled" | "failed";
+  completed?: number;
+  total?: number;
+  creditsUsed?: number;
+}
 
-export async function getJob(id: string): Promise<PseudoJob<any> | null> {
-  const [bullJob, dbJob, gcsJob] = await Promise.all([
-    getScrapeQueue().getJob(id),
-    (process.env.USE_DB_AUTHENTICATION === "true"
-      ? supabaseGetJobById(id)
-      : null) as Promise<DBJob | null>,
-    (process.env.GCS_BUCKET_NAME ? getJobFromGCS(id) : null) as Promise<
-      any | null
-    >,
-  ]);
+const documentShapeSchema = z.looseObject({});
 
-  if (!bullJob && !dbJob) return null;
+const documentSchema = z.custom<Document>(
+  value =>
+    safeParseLogged(documentShapeSchema, value, "crawl-status.document")
+      .success,
+);
 
-  const data = gcsJob ?? dbJob?.docs ?? bullJob?.returnvalue;
-  if (gcsJob === null && data) {
-    logger.warn("GCS Job not found", {
-      jobId: id,
-    });
+// Stored crawls keep crawlEntireDomain as allowBackwardCrawling.
+const crawlEntireDomainSchema = z.object({
+  allowBackwardCrawling: z.literal(true),
+});
+
+function extractDocument(
+  storedDoc: Document | undefined,
+  rawReturnValue: unknown,
+): Document | null {
+  if (storedDoc) {
+    return storedDoc;
+  }
+  const candidate: unknown = Array.isArray(rawReturnValue)
+    ? rawReturnValue[0]
+    : rawReturnValue;
+  if (candidate === null || candidate === undefined) {
+    return null;
+  }
+  const parsed = documentSchema.safeParse(candidate);
+  return parsed.success ? parsed.data : null;
+}
+
+function readCrawlEntireDomain(crawlerOptions: unknown): boolean {
+  return crawlEntireDomainSchema.safeParse(crawlerOptions).success;
+}
+
+const JOB_STORE_READ_CONCURRENCY = 20;
+const DEFAULT_CRAWL_STATUS_LIMIT = 100;
+const MAX_CRAWL_STATUS_LIMIT = 100;
+const CRAWL_STATUS_BYTES_LIMIT = 10_485_760; // 10 MiB in bytes
+const STORED_JOB_READ_BATCH_SIZE = 10;
+const NON_NEGATIVE_INT_RE = /^\d+$/;
+
+function parseNonNegativeIntQueryParam(
+  value: unknown,
+): { ok: true; value: number | undefined } | { ok: false } {
+  if (value === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (typeof value !== "string" || !NON_NEGATIVE_INT_RE.test(value)) {
+    return { ok: false };
+  }
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed)) {
+    return { ok: false };
+  }
+  return { ok: true, value: parsed };
+}
+
+async function readStoredJobs(
+  ids: ReadonlyArray<string>,
+): Promise<Map<string, StoredJob>> {
+  if (ids.length === 0) {
+    return new Map();
+  }
+  const store = service.modules.jobStore;
+  if (store.readMany) {
+    return store.readMany(ids, "scrape");
+  }
+  const result = new Map<string, StoredJob>();
+  for (let i = 0; i < ids.length; i += JOB_STORE_READ_CONCURRENCY) {
+    const batch = ids.slice(i, i + JOB_STORE_READ_CONCURRENCY);
+    const entries = await Promise.all(
+      batch.map(async id => [id, await store.read(id, "scrape")] as const),
+    );
+    for (const [id, job] of entries) {
+      if (job) {
+        result.set(id, job);
+      }
+    }
+  }
+  return result;
+}
+
+export async function getJob(
+  id: string,
+  _logger = logger,
+): Promise<PseudoJob<Document> | null> {
+  const store = service.modules.jobStore;
+  const externalStore = store.storesResultsExternally?.() ?? false;
+  const readStore = async (): Promise<{
+    stored: StoredJob | null;
+    error: Error | null;
+  }> => {
+    try {
+      return { stored: await store.read(id, "scrape"), error: null };
+    } catch (error: unknown) {
+      _logger.warn("Job store read failed", {
+        error,
+        scrapeId: id,
+      });
+      return {
+        stored: null,
+        error: error instanceof Error ? error : new Error(String(error)),
+      };
+    }
+  };
+
+  let nuqJob: NuQJob<ScrapeJobData | null, Document | null> | null;
+  let stored: StoredJob | null = null;
+  let storeReadError: Error | null = null;
+  if (externalStore) {
+    let storeResult: { stored: StoredJob | null; error: Error | null };
+    [nuqJob, storeResult] = await Promise.all([
+      scrapeQueue.getJob(id, _logger),
+      readStore(),
+    ]);
+    stored = storeResult.stored;
+    storeReadError = storeResult.error;
+  } else {
+    nuqJob = await scrapeQueue.getJob(id, _logger);
+    if (!nuqJob) {
+      const storeResult = await readStore();
+      stored = storeResult.stored;
+      storeReadError = storeResult.error;
+    }
   }
 
-  const job: PseudoJob<any> = {
+  if (!nuqJob && !stored) {
+    if (storeReadError) {
+      throw storeReadError;
+    }
+    return null;
+  }
+
+  if (nuqJob && nuqJob.data && nuqJob.data.mode !== "single_urls") {
+    return null;
+  }
+
+  if (
+    !stored?.document &&
+    storeReadError &&
+    service.modules.jobStore.storesResultsExternally?.() &&
+    nuqJob?.status === "completed" &&
+    !nuqJob.returnvalue
+  ) {
+    throw storeReadError;
+  }
+
+  const scrapeOptions =
+    nuqJob?.data && "scrapeOptions" in nuqJob.data
+      ? nuqJob.data.scrapeOptions
+      : null;
+  const status: NuQJobStatus = stored
+    ? stored.state
+    : nuqJob
+      ? nuqJob.status
+      : "failed";
+
+  const job: PseudoJob<Document> = {
     id,
-    getState: bullJob
-      ? bullJob.getState
-      : () => (dbJob!.success ? "completed" : "failed"),
-    returnvalue: Array.isArray(data) ? data[0] : data,
+    status,
+    returnvalue: extractDocument(stored?.document, nuqJob?.returnvalue),
     data: {
-      scrapeOptions: bullJob ? bullJob.data.scrapeOptions : dbJob!.page_options,
+      scrapeOptions,
     },
-    timestamp: bullJob
-      ? bullJob.timestamp
-      : new Date(dbJob!.date_added).valueOf(),
-    failedReason:
-      (bullJob ? bullJob.failedReason : dbJob!.message) || undefined,
+    timestamp:
+      stored?.completedAtMs ?? nuqJob?.createdAt.valueOf() ?? Date.now(),
+    failedReason: (stored?.error ?? nuqJob?.failedReason) || undefined,
   };
 
   return job;
 }
 
-export async function getJobs(ids: string[]): Promise<PseudoJob<any>[]> {
-  const [bullJobs, dbJobs, gcsJobs] = await Promise.all([
-    Promise.all(ids.map(x => getScrapeQueue().getJob(x))).then(x =>
-      x.filter(x => x),
-    ) as Promise<(Job<any, any, string> & { id: string })[]>,
-    process.env.USE_DB_AUTHENTICATION === "true"
-      ? supabaseGetJobsById(ids)
-      : [],
-    process.env.GCS_BUCKET_NAME
-      ? (Promise.all(
-          ids.map(async x => ({ id: x, job: await getJobFromGCS(x) })),
-        ).then(x => x.filter(x => x.job)) as Promise<
-          { id: string; job: any | null }[]
-        >)
-      : [],
+export async function getJobs(
+  ids: Array<string>,
+  _logger = logger,
+): Promise<Array<PseudoJob<Document>>> {
+  const fetchExternal = Boolean(
+    service.modules.jobStore.storesResultsExternally?.(),
+  );
+  const [nuqJobs, externalJobs] = await Promise.all([
+    scrapeQueue.getJobs(ids, _logger),
+    fetchExternal
+      ? readStoredJobs(ids)
+      : Promise.resolve(new Map<string, StoredJob>()),
   ]);
 
-  const bullJobMap = new Map<string, PseudoJob<any>>();
-  const dbJobMap = new Map<string, DBJob>();
-  const gcsJobMap = new Map<string, any>();
-
-  for (const job of bullJobs) {
-    bullJobMap.set(job.id, job);
+  const nuqJobMap = new Map<
+    string,
+    NuQJob<ScrapeJobData | null, Document | null>
+  >();
+  for (const job of nuqJobs) {
+    nuqJobMap.set(job.id, job);
   }
 
-  for (const job of dbJobs) {
-    dbJobMap.set(job.job_id, job);
+  let storedJobMap = externalJobs;
+  if (!fetchExternal) {
+    const missingIds = nuqJobs
+      .filter(
+        job =>
+          job.status === "completed" &&
+          (job.returnvalue === null || job.returnvalue === undefined),
+      )
+      .map(job => job.id);
+    if (missingIds.length > 0) {
+      storedJobMap = await readStoredJobs(missingIds);
+    }
   }
 
-  for (const job of gcsJobs) {
-    gcsJobMap.set(job.id, job.job);
-  }
-
-  const jobs: PseudoJob<any>[] = [];
+  const jobs: Array<PseudoJob<Document>> = [];
 
   for (const id of ids) {
-    const bullJob = bullJobMap.get(id);
-    const dbJob = dbJobMap.get(id);
-    const gcsJob = gcsJobMap.get(id);
+    const nuqJob = nuqJobMap.get(id);
+    const storedJob = storedJobMap.get(id);
 
-    if (!bullJob && !dbJob) continue;
-
-    const data = gcsJob ?? dbJob?.docs ?? bullJob?.returnvalue;
-    if (gcsJob === null && data) {
-      logger.warn("GCS Job not found", {
-        jobId: id,
-      });
+    if (!nuqJob) {
+      continue;
     }
 
-    const job: PseudoJob<any> = {
+    const scrapeOptions =
+      nuqJob.data && "scrapeOptions" in nuqJob.data
+        ? nuqJob.data.scrapeOptions
+        : null;
+
+    const job: PseudoJob<Document> = {
       id,
-      getState: bullJob
-        ? () => bullJob.getState()
-        : () => (dbJob!.success ? "completed" : "failed"),
-      returnvalue: Array.isArray(data) ? data[0] : data,
+      status: nuqJob.status,
+      returnvalue: extractDocument(storedJob?.document, nuqJob.returnvalue),
       data: {
-        scrapeOptions: bullJob
-          ? bullJob.data.scrapeOptions
-          : dbJob!.page_options,
+        scrapeOptions,
       },
-      timestamp: bullJob
-        ? bullJob.timestamp
-        : new Date(dbJob!.date_added).valueOf(),
-      failedReason:
-        (bullJob ? bullJob.failedReason : dbJob!.message) || undefined,
+      timestamp: nuqJob.createdAt.valueOf(),
+      failedReason: nuqJob.failedReason || undefined,
     };
 
     jobs.push(job);
@@ -158,307 +290,311 @@ export async function getJobs(ids: string[]): Promise<PseudoJob<any>[]> {
   return jobs;
 }
 
+const RUNNING_CREDITS_CACHE_TTL_MS = 2000;
+
+/**
+ * Credits for a job that is still running, shared between API processes for a
+ * short time. The finished count is part of the key, so progress always causes
+ * a fresh read. Finished jobs and billing must read `jobStore.usage` directly.
+ */
+async function readRunningCredits(
+  jobId: string,
+  requestId: string,
+  finishedJobs: number,
+): Promise<number | null> {
+  const key = `crawl-status-credits:${jobId}:${finishedJobs}`;
+  const cached = await redisEvictConnection.get(key).catch((error: unknown) => {
+    warnEvictReadFailure("v2.crawl-status.runningCredits", error);
+    return null;
+  });
+  if (cached !== null && NON_NEGATIVE_INT_RE.test(cached)) {
+    return Number(cached);
+  }
+
+  const credits = await service.modules.jobStore.usage(requestId, {
+    emptyAsZero: true,
+  });
+  if (credits !== null) {
+    void redisEvictConnection
+      .set(key, credits, "PX", RUNNING_CREDITS_CACHE_TTL_MS)
+      .catch((error: unknown) => {
+        warnEvictWriteFailure("v2.crawl-status.runningCredits", error);
+      });
+  }
+  return credits;
+}
+
 export async function crawlStatusController(
   req: RequestWithAuth<CrawlStatusParams, undefined, CrawlStatusResponse>,
   res: Response<CrawlStatusResponse>,
   isBatch = false,
 ) {
-  const isPreviewTeam = req.auth.team_id?.startsWith("preview");
-  const start =
-    typeof req.query.skip === "string" ? parseInt(req.query.skip, 10) : 0;
-  const end =
-    typeof req.query.limit === "string"
-      ? start + parseInt(req.query.limit, 10) - 1
-      : undefined;
+  const uuidReg =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (!req.params.jobId || !uuidReg.test(req.params.jobId)) {
+    return res.status(400).json({
+      success: false,
+      error: "Invalid job ID",
+    });
+  }
 
+  const parsedSkip = parseNonNegativeIntQueryParam(req.query.skip);
+  if (
+    !parsedSkip.ok ||
+    (parsedSkip.value !== undefined &&
+      parsedSkip.value > Number.MAX_SAFE_INTEGER - MAX_CRAWL_STATUS_LIMIT)
+  ) {
+    return res.status(400).json({
+      success: false,
+      error: "Invalid skip parameter: must be a non-negative integer",
+    });
+  }
+
+  const parsedLimit = parseNonNegativeIntQueryParam(req.query.limit);
+  if (!parsedLimit.ok) {
+    return res.status(400).json({
+      success: false,
+      error: "Invalid limit parameter: must be a non-negative integer",
+    });
+  }
+
+  const start = parsedSkip.value ?? 0;
+  const pageSize =
+    parsedLimit.value !== undefined
+      ? Math.min(parsedLimit.value, MAX_CRAWL_STATUS_LIMIT)
+      : DEFAULT_CRAWL_STATUS_LIMIT;
+
+  const group = await crawlGroup.getGroup(req.params.jobId);
+  const groupAnyJob = await scrapeQueue.getGroupAnyJob(
+    req.params.jobId,
+    req.auth.team_id,
+  );
   const sc = await getCrawl(req.params.jobId);
 
-  const djoCutoff = Date.now() - 250;
-
-  if (sc) {
-    if (sc.team_id !== req.auth.team_id) {
-      // Allow preview tokens to access preview jobs regardless of IP-derived team_id mismatch
-      const scIsPreview = sc.team_id?.startsWith("preview");
-      if (!(isPreviewTeam && scIsPreview)) {
-        return res.status(404).json({ success: false, error: "Job not found" });
-      }
-    }
-  } else if (process.env.USE_DB_AUTHENTICATION === "true") {
-    if (isPreviewTeam) {
-      // Preview teams do not persist crawls in DB; avoid DB lookup that can 500
-      return res.status(404).json({ success: false, error: "Job not found" });
-    }
-    const { data: crawlJobs, error: crawlJobError } = await supabase_rr_service
-      .from("firecrawl_jobs")
-      .select("*")
-      .eq("job_id", req.params.jobId)
-      .limit(1);
-
-    if (crawlJobError) {
-      logger.error("Error getting crawl job", { error: crawlJobError });
-      throw new Error("Error getting crawl job", { cause: crawlJobError });
-    }
-
-    if (!crawlJobs || crawlJobs.length === 0) {
-      return res.status(404).json({ success: false, error: "Job not found" });
-    }
-
-    const crawlJob = crawlJobs[0];
-
-    if (crawlJob.team_id !== req.auth.team_id) {
-      return res.status(404).json({ success: false, error: "Job not found" });
-    }
-
-    const crawlTtlHours = req.acuc?.flags?.crawlTtlHours ?? 24;
-    const crawlTtlMs = crawlTtlHours * 60 * 60 * 1000;
-
-    if (
-      new Date().valueOf() - new Date(crawlJob.date_added).valueOf() >
-      crawlTtlMs
-    ) {
-      return res.status(404).json({ success: false, error: "Job expired" });
-    }
-  } else {
-    // if SC is gone and no DB, that means the job is expired, or never existed to begin with
+  if (!group || (!groupAnyJob && (!sc || sc.team_id !== req.auth.team_id))) {
     return res.status(404).json({ success: false, error: "Job not found" });
   }
 
-  let outputBulkA: {
-    status?: "completed" | "scraping" | "cancelled";
-    completed?: number;
-    total?: number;
-    creditsUsed?: number;
+  const zeroDataRetention = !!(
+    storedZeroDataRetention(groupAnyJob?.data) ?? storedZeroDataRetention(sc)
+  );
+
+  const numericStats = await scrapeQueue.getGroupNumericStats(
+    req.params.jobId,
+    logger.child({ zeroDataRetention }),
+  );
+
+  const requestId = sc?.requestId ?? req.params.jobId;
+  const isRunning = group.status === "active" && !sc?.cancelled;
+  const creditsBilled = isRunning
+    ? await readRunningCredits(
+        req.params.jobId,
+        requestId,
+        (numericStats.completed ?? 0) + (numericStats.failed ?? 0),
+      )
+    : await service.modules.jobStore.usage(requestId, { emptyAsZero: true });
+
+  // check if the crawl failed during kickoff (e.g. queue full)
+  const crawlError = await getCrawlError(req.params.jobId);
+
+  const outputBulkA: CrawlStatusSummary = {
+    status: sc?.cancelled
+      ? "cancelled"
+      : group.status === "active"
+        ? "scraping"
+        : group.status,
+    completed: numericStats.completed ?? 0,
+    total:
+      (numericStats.completed ?? 0) +
+      (numericStats.active ?? 0) +
+      (numericStats.queued ?? 0) +
+      (numericStats.backlog ?? 0),
+    creditsUsed: creditsBilled ?? -1,
   };
 
-  if (sc) {
-    // Local mode (easier, low-pressure)
-    const kickoffFinished = await isCrawlKickoffFinished(req.params.jobId);
-    let total = await getCrawlQualifiedJobCount(req.params.jobId);
+  // if the crawl has a stored error and no jobs were ever created, mark as failed
+  if (
+    crawlError &&
+    outputBulkA.total === 0 &&
+    outputBulkA.status === "completed"
+  ) {
+    outputBulkA.status = "failed";
+  }
 
-    let completed = await getDoneJobsOrderedLength(req.params.jobId, djoCutoff);
-    let creditsUsed =
-      completed *
-      (sc.scrapeOptions?.formats?.find(
-        x => typeof x === "object" && x.type === "json",
-      )
-        ? 5
-        : 1);
+  // if the crawl failed during kickoff, return immediately without fetching/processing jobs (there are none)
+  if (outputBulkA.status === "failed" && crawlError) {
+    const createdAtMs = sc?.createdAt;
+    return res.status(200).json({
+      success: false,
+      error: crawlError,
+      status: "failed",
+      completed: 0,
+      total: 0,
+      creditsUsed: outputBulkA.creditsUsed ?? 0,
+      expiresAt: (await getCrawlExpiry(req.params.jobId)).toISOString(),
+      data: [],
+      ...(createdAtMs && {
+        createdAt: new Date(createdAtMs).toISOString(),
+        completedAt: new Date(createdAtMs).toISOString(),
+        duration: 0,
+      }),
+    });
+  }
 
-    if (process.env.USE_DB_AUTHENTICATION === "true" && !isPreviewTeam) {
-      const creditsRpc = await supabase_service.rpc(
-        "credits_billed_by_crawl_id_1",
-        {
-          i_crawl_id: req.params.jobId,
-        },
-        { get: true },
-      );
-
-      creditsUsed = creditsRpc.data?.[0]?.credits_billed ?? creditsUsed;
-
-      if (
-        total === 0 &&
-        completed === 0 &&
-        Date.now() - sc.createdAt > 1000 * 60
-      ) {
-        const x = await supabase_service.rpc(
-          "crawl_status_job_count_1",
-          {
-            i_team_id: req.auth.team_id,
-            i_crawl_id: req.params.jobId,
-          },
-          { get: true },
+  const doneJobs =
+    pageSize === 0
+      ? []
+      : await scrapeQueue.getGroupJobs(
+          req.params.jobId,
+          "completed",
+          pageSize,
+          start,
+          logger.child({ zeroDataRetention }),
         );
 
-        total = x.data?.[0]?.count ?? 0;
-        completed = total;
-      }
-    }
+  const scrapes: Array<Document> = [];
+  let iteratedOver = 0;
+  let bytes = 0;
 
-    outputBulkA = {
-      status: sc.cancelled
-        ? "cancelled"
-        : completed === total && kickoffFinished
-          ? "completed"
-          : "scraping",
-      total,
-      completed,
-      creditsUsed,
-    };
-  } else {
-    // DB must be specified at this point, otherwise control flow kills execution earlier
-    // DB mode (once job expires from Redis)
-    const { data: crawlJobCounts, error: crawlJobCountsError } =
-      await supabase_service.rpc(
-        "crawl_status_job_count_1",
-        {
-          i_team_id: req.auth.team_id,
-          i_crawl_id: req.params.jobId,
-        },
-        { get: true },
-      );
-
-    if (crawlJobCountsError || !crawlJobCounts || crawlJobCounts.length === 0) {
-      logger.error("Error getting crawl job count", {
-        error: crawlJobCountsError,
-      });
-      throw new Error("Error getting crawl job count", {
-        cause: crawlJobCountsError,
+  const appendScrape = (id: string, scrape: Document | null) => {
+    if (scrape) {
+      scrapes.push(scrape);
+      bytes += Buffer.byteLength(JSON.stringify(scrape), "utf8");
+    } else {
+      logger.warn("Job was considered done, but returnvalue is undefined!", {
+        jobId: id,
+        returnvalue: scrape,
+        zeroDataRetention,
       });
     }
-
-    const crawlJobCount: number = crawlJobCounts[0].count ?? 0;
-
-    const creditsRpc = await supabase_service.rpc(
-      "credits_billed_by_crawl_id_1",
-      {
-        i_crawl_id: req.params.jobId,
-      },
-      { get: true },
-    );
-
-    const creditsUsed = creditsRpc.data?.[0]?.credits_billed ?? crawlJobCount;
-
-    outputBulkA = {
-      status: "completed", // Salvage expired job
-      total: crawlJobCount,
-      completed: crawlJobCount,
-      creditsUsed,
-    };
-  }
-
-  let outputBulkB: {
-    data: Document[];
-    next: string | undefined;
+    iteratedOver++;
   };
 
-  if (process.env.USE_DB_AUTHENTICATION === "true" && !isPreviewTeam) {
-    // new DB-based path
-    const { data, error } = await supabase_service.rpc(
-      "crawl_status_1",
-      {
-        i_team_id: req.auth.team_id,
-        i_crawl_id: req.params.jobId,
-        i_start: start,
-        i_end: end ?? start + 100,
-      },
-      { get: true },
-    );
-
-    if (error || !data) {
-      logger.error("Error getting crawl status from DB", { error });
-      throw new Error("Error getting crawl status from DB", { cause: error });
+  let index = 0;
+  while (index < doneJobs.length && bytes < CRAWL_STATUS_BYTES_LIMIT) {
+    const job = doneJobs[index];
+    if (job.returnvalue !== null && job.returnvalue !== undefined) {
+      appendScrape(job.id, extractDocument(undefined, job.returnvalue));
+      index++;
+      continue;
     }
 
-    const scrapeIds = data?.map(x => x.id) ?? [];
-    let scrapes: Document[] = [];
-    let iteratedOver = 0;
-    let bytes = 0;
-    const bytesLimit = 10485760; // 10 MiB in bytes
+    const batchJobs: typeof doneJobs = [];
+    while (
+      index < doneJobs.length &&
+      batchJobs.length < STORED_JOB_READ_BATCH_SIZE &&
+      (doneJobs[index].returnvalue === null ||
+        doneJobs[index].returnvalue === undefined)
+    ) {
+      batchJobs.push(doneJobs[index]);
+      index++;
+    }
 
-    const scrapeBlobs = await Promise.all(
-      scrapeIds.map(async x => [x, (await getJobFromGCS(x))?.[0]]),
-    );
-
-    for (const [id, scrape] of scrapeBlobs) {
-      if (scrape) {
-        scrapes.push(scrape);
-        bytes += JSON.stringify(scrape).length;
-      } else {
-        logger.warn("Job was considered done, but returnvalue is undefined!", {
-          jobId: id,
-          returnvalue: scrape,
-        });
-      }
-
-      iteratedOver++;
-
-      if (bytes > bytesLimit) {
+    const storedById = await readStoredJobs(batchJobs.map(x => x.id));
+    for (const batchJob of batchJobs) {
+      appendScrape(
+        batchJob.id,
+        extractDocument(
+          storedById.get(batchJob.id)?.document,
+          batchJob.returnvalue,
+        ),
+      );
+      if (bytes >= CRAWL_STATUS_BYTES_LIMIT) {
         break;
       }
     }
+  }
 
-    if (bytes > bytesLimit && scrapes.length !== 1) {
-      scrapes.splice(scrapes.length - 1, 1);
-      iteratedOver--;
+  if (bytes > CRAWL_STATUS_BYTES_LIMIT && scrapes.length !== 1) {
+    scrapes.splice(scrapes.length - 1, 1);
+    iteratedOver--;
+  }
+
+  const limitQuery =
+    parsedLimit.value !== undefined ? `&limit=${pageSize}` : "";
+  const outputBulkB = {
+    data: scrapes,
+    // Only completed documents are paged, so a finished job's cursor ends after
+    // its last one. `completed` is read before this page, so a full or
+    // size-capped page keeps the cursor for jobs that finished meanwhile.
+    next:
+      pageSize > 0 &&
+      (outputBulkA.status === "scraping" ||
+        (outputBulkA.completed ?? 0) > start + iteratedOver ||
+        doneJobs.length > iteratedOver ||
+        (outputBulkA.status !== "completed" &&
+          doneJobs.length > 0 &&
+          doneJobs.length === pageSize))
+        ? `${req.protocol}://${req.host}/v2/${isBatch ? "batch/scrape" : "crawl"}/${req.params.jobId}?skip=${start + iteratedOver}${limitQuery}`
+        : undefined,
+  };
+
+  // Check for robots.txt blocked URLs and add warning if found
+  let warning: string | undefined;
+  try {
+    const rbCount = await getCrawlRobotsBlockedCount(req.params.jobId);
+    // Emit as separate simple logs so no meta is lost in sinks
+    const statusNow = outputBulkA.status ?? "scraping";
+    if (rbCount > 0 && statusNow !== "scraping") {
+      warning = `One or more pages could not be crawled because the site's robots.txt disallows them. See the robotsBlocked list on GET /v2/${isBatch ? "batch/scrape" : "crawl"}/${req.params.jobId}/errors. Teams with the feature enabled can set ignoreRobotsTxt: true.`;
     }
+  } catch (error: unknown) {
+    // If we can't check robots blocked URLs, continue without warning
+    logger.debug("Failed to check robots blocked URLs", {
+      error,
+      zeroDataRetention,
+    });
+  }
 
-    outputBulkB = {
-      data: scrapes,
-      next:
-        (outputBulkA.total ?? 0) > start + iteratedOver
-          ? `${process.env.ENV === "local" ? req.protocol : "https"}://${req.get("host")}/v2/${isBatch ? "batch/scrape" : "crawl"}/${req.params.jobId}?skip=${start + iteratedOver}${req.query.limit ? `&limit=${req.query.limit}` : ""}`
-          : undefined,
-    };
-  } else {
-    // old BullMQ-based path
-    const doneJobs = await getDoneJobsOrderedUntil(
-      req.params.jobId,
-      djoCutoff,
-      start,
-      end !== undefined ? end - start : 100,
-    );
-
-    let scrapes: Document[] = [];
-    let iteratedOver = 0;
-    let bytes = 0;
-    const bytesLimit = 10485760; // 10 MiB in bytes
-
-    for (const jobId of doneJobs) {
-      const job = await getScrapeQueue().getJob(jobId);
-      const state = await job?.getState();
-
-      if (state === "failed") {
-        continue;
-      }
-
-      let doc: Document | undefined;
-      if (job?.returnvalue) {
-        doc = job.returnvalue as Document;
-      } else {
-        const gcsDocs = await getJobFromGCS(jobId);
-        if (gcsDocs && gcsDocs.length > 0) {
-          doc = gcsDocs[0] as Document;
-        } else {
-          logger.warn(
-            "Job was considered done, but neither BullMQ returnvalue nor GCS blob is available!",
-            { scrapeId: jobId, crawlId: req.params.jobId, state },
-          );
+  // Check if we should warn about base domain for crawl results
+  const resultCount =
+    outputBulkA.completed ?? outputBulkA.total ?? outputBulkB.data.length;
+  const currentStatus = outputBulkA.status ?? "scraping";
+  if (!warning && currentStatus !== "scraping" && resultCount <= 1) {
+    // Get the original crawl URL and options from stored crawl data
+    const crawl = await getCrawl(req.params.jobId);
+    if (crawl && crawl.originUrl && !isBaseDomain(crawl.originUrl)) {
+      // Don't show warning if user is already using crawlEntireDomain
+      const isUsingCrawlEntireDomain = readCrawlEntireDomain(
+        crawl.crawlerOptions,
+      );
+      if (!isUsingCrawlEntireDomain) {
+        const baseDomain = extractBaseDomain(crawl.originUrl);
+        if (baseDomain) {
+          warning = `Only ${resultCount} result(s) found. For broader coverage, try crawling with crawlEntireDomain=true or start from a higher-level path like ${baseDomain}`;
         }
       }
-
-      if (doc) {
-        scrapes.push(doc);
-        bytes += JSON.stringify(doc).length;
-        iteratedOver++;
-      }
-
-      if (bytes > bytesLimit) {
-        break;
-      }
     }
-
-    if (bytes > bytesLimit && scrapes.length !== 1) {
-      scrapes.splice(scrapes.length - 1, 1);
-      iteratedOver--;
-    }
-
-    outputBulkB = {
-      data: scrapes,
-      next:
-        (outputBulkA.total ?? 0) > start + iteratedOver
-          ? `${process.env.ENV === "local" ? req.protocol : "https"}://${req.get("host")}/v2/${isBatch ? "batch/scrape" : "crawl"}/${req.params.jobId}?skip=${start + iteratedOver}${req.query.limit ? `&limit=${req.query.limit}` : ""}`
-          : undefined,
-    };
   }
+
+  const status = outputBulkA.status ?? "scraping";
+  const createdAtMs = sc?.createdAt;
+  const lastDoneMs =
+    status !== "scraping"
+      ? await getLastDoneJobTimestamp(req.params.jobId)
+      : null;
+  const completedAtMs =
+    status === "completed" || status === "failed" || status === "cancelled"
+      ? (lastDoneMs ?? createdAtMs ?? null)
+      : null;
+  const durationSeconds = createdAtMs
+    ? Math.max(0, ((completedAtMs ?? Date.now()) - createdAtMs) / 1000)
+    : undefined;
 
   return res.status(200).json({
     success: true,
-    status: outputBulkA.status ?? "scraping",
+    status,
     completed: outputBulkA.completed ?? 0,
     total: outputBulkA.total ?? 0,
     creditsUsed: outputBulkA.creditsUsed ?? 0,
     expiresAt: (await getCrawlExpiry(req.params.jobId)).toISOString(),
     next: outputBulkB.next,
     data: outputBulkB.data,
+    ...(createdAtMs && { createdAt: new Date(createdAtMs).toISOString() }),
+    ...(completedAtMs && {
+      completedAt: new Date(completedAtMs).toISOString(),
+    }),
+    ...(durationSeconds !== undefined && { duration: durationSeconds }),
+    ...(warning && { warning }),
   });
 }

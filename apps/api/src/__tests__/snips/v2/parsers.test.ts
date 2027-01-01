@@ -1,4 +1,11 @@
-import { scrape, scrapeRaw, scrapeTimeout, idmux, Identity } from "./lib";
+import {
+  ALLOW_TEST_SUITE_WEBSITE,
+  describeIf,
+  TEST_PRODUCTION,
+  TEST_SUITE_WEBSITE,
+} from "../lib";
+import type { Identity } from "./lib";
+import { scrape, scrapeRaw, scrapeTimeout, idmux } from "./lib";
 
 let identity: Identity;
 
@@ -6,13 +13,14 @@ beforeAll(async () => {
   identity = await idmux({
     name: "parsers",
     concurrency: 100,
-    credits: 1000000,
+    credits: 1_000_000,
   });
-}, 10000 + scrapeTimeout);
+}, 10_000 + scrapeTimeout);
 
-describe("Parsers parameter tests", () => {
-  const pdfUrl = "https://www.orimi.com/pdf-test.pdf";
-  const htmlUrl = "https://firecrawl.dev";
+describeIf(ALLOW_TEST_SUITE_WEBSITE)("Parsers parameter tests", () => {
+  const pdfUrl = `${TEST_SUITE_WEBSITE}/example.pdf`;
+  const longPdfUrl = `${TEST_SUITE_WEBSITE}/example-long.pdf`;
+  const htmlUrl = TEST_SUITE_WEBSITE;
 
   describe("Array format", () => {
     it.concurrent(
@@ -128,7 +136,7 @@ describe("Parsers parameter tests", () => {
         const response = await scrape(
           {
             url: pdfUrl,
-            parsers: [{ type: "pdf", maxPages: 10000 }],
+            parsers: [{ type: "pdf", maxPages: 10_000 }],
           },
           identity,
         );
@@ -136,7 +144,100 @@ describe("Parsers parameter tests", () => {
         expect(response.markdown).toBeDefined();
         expect(response.markdown).toContain("PDF Test File");
         expect(response.metadata.numPages).toBeGreaterThan(0);
-        expect(response.metadata.numPages).toBeLessThan(10000);
+        expect(response.metadata.numPages).toBeLessThan(10_000);
+        // When the cap exceeds the real page count nothing is truncated, so
+        // totalPages should be reported and equal numPages.
+        expect(response.metadata.totalPages).toBe(response.metadata.numPages);
+      },
+      scrapeTimeout * 2,
+    );
+
+    it.concurrent(
+      "reports totalPages when a PDF is truncated by maxPages",
+      async () => {
+        // example-long.pdf has many pages; cap well below the real count.
+        const truncated = await scrape(
+          {
+            url: longPdfUrl,
+            parsers: [{ type: "pdf", maxPages: 5 }],
+          },
+          identity,
+        );
+
+        expect(truncated.metadata.numPages).toBe(5);
+        // The true total is reported even though only 5 pages were parsed.
+        expect(truncated.metadata.totalPages).toBeDefined();
+        expect(truncated.metadata.totalPages!).toBeGreaterThan(
+          truncated.metadata.numPages!,
+        );
+
+        // The reported total should match an uncapped scrape's page count.
+        const full = await scrape(
+          {
+            url: longPdfUrl,
+            parsers: [{ type: "pdf" }],
+          },
+          identity,
+        );
+
+        expect(full.metadata.totalPages).toBe(full.metadata.numPages);
+        expect(truncated.metadata.totalPages).toBe(full.metadata.numPages);
+      },
+      scrapeTimeout * 10,
+    );
+  });
+
+  describe("Mode - object format", () => {
+    it.concurrent(
+      "accepts mode: 'fast' and parses PDF with Rust parser",
+      async () => {
+        const response = await scrape(
+          {
+            url: pdfUrl,
+            parsers: [{ type: "pdf", mode: "fast" }],
+          },
+          identity,
+        );
+
+        expect(response.markdown).toBeDefined();
+        expect(response.markdown).toContain("PDF Test File");
+        expect(response.metadata.numPages).toBeGreaterThan(0);
+      },
+      scrapeTimeout * 2,
+    );
+
+    it.concurrent(
+      "accepts mode: 'auto' and parses PDF",
+      async () => {
+        const response = await scrape(
+          {
+            url: pdfUrl,
+            parsers: [{ type: "pdf", mode: "auto" }],
+          },
+          identity,
+        );
+
+        expect(response.markdown).toBeDefined();
+        expect(response.markdown).toContain("PDF Test File");
+        expect(response.metadata.numPages).toBeGreaterThan(0);
+      },
+      scrapeTimeout * 2,
+    );
+
+    it.concurrent(
+      "accepts mode with maxPages combined",
+      async () => {
+        const response = await scrape(
+          {
+            url: pdfUrl,
+            parsers: [{ type: "pdf", mode: "fast", maxPages: 1 }],
+          },
+          identity,
+        );
+
+        expect(response.markdown).toBeDefined();
+        expect(response.markdown).toContain("PDF Test File");
+        expect(response.metadata.numPages).toBe(1);
       },
       scrapeTimeout * 2,
     );
@@ -168,7 +269,7 @@ describe("Parsers parameter tests", () => {
         const raw = await scrapeRaw(
           {
             url: pdfUrl,
-            parsers: ["invalid-parser" as any],
+            parsers: ["invalid-parser"],
           },
           identity,
         );
@@ -186,7 +287,7 @@ describe("Parsers parameter tests", () => {
         const raw = await scrapeRaw(
           {
             url: pdfUrl,
-            parsers: "pdf" as any,
+            parsers: "pdf",
           },
           identity,
         );
@@ -204,7 +305,7 @@ describe("Parsers parameter tests", () => {
         const raw = await scrapeRaw(
           {
             url: pdfUrl,
-            parsers: { pdf: true } as any,
+            parsers: { pdf: true },
           },
           identity,
         );
@@ -240,7 +341,65 @@ describe("Parsers parameter tests", () => {
         const raw = await scrapeRaw(
           {
             url: pdfUrl,
-            parsers: [{ type: "pdf", maxPages: 10001 }],
+            parsers: [{ type: "pdf", maxPages: 10_001 }],
+          },
+          identity,
+        );
+
+        expect(raw.statusCode).toBe(400);
+        expect(raw.body.success).toBe(false);
+        expect(raw.body.error).toBe("Bad Request");
+      },
+      scrapeTimeout,
+    );
+
+    it.concurrent(
+      "rejects invalid mode in object format",
+      async () => {
+        const raw = await scrapeRaw(
+          {
+            url: pdfUrl,
+            parsers: [{ type: "pdf", mode: "invalid" }],
+          },
+          identity,
+        );
+
+        expect(raw.statusCode).toBe(400);
+        expect(raw.body.success).toBe(false);
+        expect(raw.body.error).toBe("Bad Request");
+      },
+      scrapeTimeout,
+    );
+
+    it.concurrent(
+      "rejects non-boolean pages",
+      async () => {
+        const raw = await scrapeRaw(
+          {
+            url: pdfUrl,
+            parsers: [{ type: "pdf", pages: "yes" }],
+          },
+          identity,
+        );
+
+        expect(raw.statusCode).toBe(400);
+        expect(raw.body.success).toBe(false);
+        expect(raw.body.error).toBe(
+          TEST_PRODUCTION
+            ? "Bad Request"
+            : "Unrecognized key in body -- please review the v2 API documentation for request body changes",
+        );
+      },
+      scrapeTimeout,
+    );
+
+    it.concurrent(
+      "rejects colon-separated shorthand strings",
+      async () => {
+        const raw = await scrapeRaw(
+          {
+            url: pdfUrl,
+            parsers: ["pdf:fast"],
           },
           identity,
         );
@@ -265,10 +424,13 @@ describe("Parsers parameter tests", () => {
           identity,
         );
 
-        // Should bill based on number of pages when PDF parsing is enabled
-        expect(response.metadata.creditsUsed).toBeGreaterThanOrEqual(
-          response.metadata.numPages || 1,
-        );
+        if (TEST_PRODUCTION) {
+          expect(response.metadata.creditsUsed).toBeGreaterThanOrEqual(
+            response.metadata.numPages || 1,
+          );
+        } else {
+          expect(response.metadata.creditsUsed).toBeUndefined();
+        }
       },
       scrapeTimeout * 2,
     );
@@ -284,8 +446,11 @@ describe("Parsers parameter tests", () => {
           identity,
         );
 
-        // Should bill flat rate (1 credit) when PDF parsing is disabled
-        expect(response.metadata.creditsUsed).toBe(1);
+        if (TEST_PRODUCTION) {
+          expect(response.metadata.creditsUsed).toBe(1);
+        } else {
+          expect(response.metadata.creditsUsed).toBeUndefined();
+        }
       },
       scrapeTimeout * 2,
     );
@@ -301,8 +466,11 @@ describe("Parsers parameter tests", () => {
           identity,
         );
 
-        // Should bill based on limited pages (1 page = 1 credit)
-        expect(response.metadata.creditsUsed).toBe(1);
+        if (TEST_PRODUCTION) {
+          expect(response.metadata.creditsUsed).toBe(1);
+        } else {
+          expect(response.metadata.creditsUsed).toBeUndefined();
+        }
         expect(response.metadata.numPages).toBe(1);
       },
       scrapeTimeout * 2,

@@ -1,9 +1,7 @@
 import axios from "axios";
-import dotenv from "dotenv";
-import { SearchV2Response, WebSearchResult } from "../../lib/entities";
+import { config } from "../../config";
+import type { SearchV2Response, WebSearchResult } from "../../lib/entities";
 import { logger } from "../../lib/logger";
-
-dotenv.config();
 
 interface SearchOptions {
   tbs?: string;
@@ -11,57 +9,111 @@ interface SearchOptions {
   lang?: string;
   country?: string;
   location?: string;
+  safe?: boolean;
   num_results: number;
   page?: number;
+}
+
+interface SearxngApiResult {
+  url: string;
+  title: string;
+  content: string;
+}
+
+interface SearxngApiResponse {
+  results?: Array<SearxngApiResult>;
+}
+
+interface SearxngParams {
+  q: string;
+  language: string | undefined;
+  engines: string;
+  categories: string;
+  pageno: number;
+  format: string;
+  safesearch?: number;
 }
 
 export async function searxng_search(
   q: string,
   options: SearchOptions,
 ): Promise<SearchV2Response> {
-  const params = {
-    q: q,
-    language: options.lang,
-    // gl: options.country, //not possible with SearXNG
-    // location: options.location, //not possible with SearXNG
-    // num: options.num_results, //not possible with SearXNG
-    engines: process.env.SEARXNG_ENGINES || "",
-    categories: process.env.SEARXNG_CATEGORIES || "",
-    pageno: options.page ?? 1,
-    format: "json",
-  };
+  const resultsPerPage = 20;
+  const requestedResults = Math.max(options.num_results, 0);
+  const startPage = options.page ?? 1;
 
-  const url = process.env.SEARXNG_ENDPOINT!;
-  // Remove trailing slash if it exists
+  const url = config.SEARXNG_ENDPOINT;
+  if (!url) {
+    return {};
+  }
   const cleanedUrl = url.endsWith("/") ? url.slice(0, -1) : url;
-
-  // Concatenate "/search" to the cleaned URL
   const finalUrl = cleanedUrl + "/search";
 
-  try {
-    const response = await axios.get(finalUrl, {
+  const fetchPage = async (page: number): Promise<Array<WebSearchResult>> => {
+    const params: SearxngParams = {
+      q,
+      language: options.lang,
+      // gl: options.country, //not possible with SearXNG
+      // location: options.location, //not possible with SearXNG
+      // num: options.num_results, //not possible with SearXNG
+      engines: config.SEARXNG_ENGINES ?? "",
+      categories: config.SEARXNG_CATEGORIES ?? "",
+      pageno: page,
+      format: "json",
+    };
+    if (options.safe) {
+      // 2 = strict; omitted otherwise so the instance default applies
+      params.safesearch = 2;
+    }
+
+    const response = await axios.get<SearxngApiResponse>(finalUrl, {
       headers: {
         "Content-Type": "application/json",
       },
-      params: params,
+      params,
     });
 
     const data = response.data;
 
     if (data && Array.isArray(data.results)) {
-      const webResults: WebSearchResult[] = data.results.map((a: any) => ({
+      return data.results.map(a => ({
         url: a.url,
         title: a.title,
         description: a.content,
       }));
+    }
 
-      return {
-        web: webResults,
-      };
-    } else {
+    return [];
+  };
+
+  try {
+    if (requestedResults === 0) {
       return {};
     }
-  } catch (error) {
+
+    const pagesToFetch = Math.max(
+      1,
+      Math.ceil(requestedResults / resultsPerPage),
+    );
+    let webResults: Array<WebSearchResult> = [];
+
+    for (let pageOffset = 0; pageOffset < pagesToFetch; pageOffset += 1) {
+      const pageResults = await fetchPage(startPage + pageOffset);
+      if (pageResults.length === 0) {
+        break;
+      }
+      webResults = webResults.concat(pageResults);
+      if (webResults.length >= requestedResults) {
+        break;
+      }
+    }
+
+    return webResults.length > 0
+      ? {
+          web: webResults.slice(0, requestedResults),
+        }
+      : {};
+  } catch (error: unknown) {
     logger.error(`There was an error searching for content`, { error });
     return {};
   }

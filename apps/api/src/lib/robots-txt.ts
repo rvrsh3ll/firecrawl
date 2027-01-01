@@ -1,29 +1,54 @@
-import robotsParser, { Robot } from "robots-parser";
-import { Logger } from "winston";
-import { ScrapeOptions, scrapeOptions } from "../controllers/v2/types";
+import robotsParser from "robots-parser";
+import type { Logger } from "winston";
+import type { ScrapeOptions } from "../controllers/v2/types";
+import {
+  getV2RequestSchemas,
+  scrapeOptionsAcceptsMaxAge,
+} from "../controllers/v2/types";
 import { scrapeURL } from "../scraper/scrapeURL";
-import { Engine } from "../scraper/scrapeURL/engines";
+import type { Engine } from "../scraper/scrapeURL/engines";
+import type { DataPolicy, RequestContext } from "../service/request-context";
+import { installedService } from "../service/service";
 import { CostTracking } from "./cost-tracking";
 
-const useFireEngine =
-  process.env.FIRE_ENGINE_BETA_URL !== "" &&
-  process.env.FIRE_ENGINE_BETA_URL !== undefined;
+type Robot = ReturnType<typeof robotsParser>;
 
-export interface RobotsTxtChecker {
+const ROBOTS_MAX_AGE = 1 * 24 * 60 * 60 * 1000;
+
+interface RobotsTxtChecker {
   robotsTxtUrl: string;
   robotsTxt: string;
   robots: Robot;
+}
+
+interface RobotsScrapeOptionsInput {
+  formats: Array<string>;
+  timeout: number;
+  maxAge?: number;
+  location?: ScrapeOptions["location"];
+  headers?: Record<string, string>;
+  skipTlsVerification?: boolean;
 }
 
 export async function fetchRobotsTxt(
   {
     url,
     zeroDataRetention,
+    usOnly,
+    dataPolicy,
     location,
+    headers,
+    skipCache,
+    skipTlsVerification,
   }: {
     url: string;
     zeroDataRetention: boolean;
+    usOnly?: boolean;
+    dataPolicy?: DataPolicy;
+    skipTlsVerification?: boolean;
     location?: ScrapeOptions["location"];
+    headers?: Record<string, string>;
+    skipCache?: boolean;
   },
   scrapeId: string,
   logger: Logger,
@@ -32,35 +57,48 @@ export async function fetchRobotsTxt(
   const urlObj = new URL(url);
   const robotsTxtUrl = `${urlObj.protocol}//${urlObj.host}/robots.txt`;
 
-  const shouldPrioritizeFireEngine = location && useFireEngine;
+  const forceEngine: Array<Engine> = ["fetch"];
+  const parentCtx: RequestContext = {
+    teamId: "robots-txt",
+    zeroDataRetention,
+  };
+  if (usOnly) {
+    parentCtx.usOnly = true;
+  }
+  if (dataPolicy !== undefined) {
+    parentCtx.dataPolicy = dataPolicy;
+  }
+  const systemCtx =
+    installedService()?.modules.policy.system("robots-txt", parentCtx) ??
+    parentCtx;
 
-  const forceEngine: Engine[] = [
-    ...(shouldPrioritizeFireEngine
-      ? [
-          "fire-engine;tlsclient" as const,
-          "fire-engine;tlsclient;stealth" as const,
-        ]
-      : []),
-    "fetch",
-    ...(!shouldPrioritizeFireEngine && useFireEngine
-      ? [
-          "fire-engine;tlsclient" as const,
-          "fire-engine;tlsclient;stealth" as const,
-        ]
-      : []),
-  ];
+  const schema = getV2RequestSchemas().scrapeOptions;
+  const rawScrapeOptions: RobotsScrapeOptionsInput = {
+    formats: ["rawHtml"],
+    timeout: 8000,
+  };
+  if (scrapeOptionsAcceptsMaxAge(schema)) {
+    rawScrapeOptions.maxAge = skipCache ? 0 : ROBOTS_MAX_AGE;
+  }
+  if (location) {
+    rawScrapeOptions.location = location;
+  }
+  if (headers) {
+    rawScrapeOptions.headers = headers;
+  }
+  if (skipTlsVerification) {
+    rawScrapeOptions.skipTlsVerification = skipTlsVerification;
+  }
 
-  let content: string = "";
   const response = await scrapeURL(
     "robots-txt;" + scrapeId,
     robotsTxtUrl,
-    scrapeOptions.parse({
-      formats: ["rawHtml"],
-      ...(location ? { location } : {}),
-    }),
+    schema.parse(rawScrapeOptions),
     {
+      ctx: systemCtx,
       forceEngine,
       v0DisableJsDom: true,
+      orgId: null,
       externalAbort: abort
         ? {
             signal: abort,
@@ -70,8 +108,8 @@ export async function fetchRobotsTxt(
             },
           }
         : undefined,
-      teamId: "robots-txt",
-      zeroDataRetention,
+      teamId: systemCtx.teamId,
+      zeroDataRetention: systemCtx.zeroDataRetention,
     },
     new CostTracking(),
   );
@@ -81,23 +119,26 @@ export async function fetchRobotsTxt(
     response.document.metadata.statusCode >= 200 &&
     response.document.metadata.statusCode < 300
   ) {
-    content = response.document.rawHtml!;
-  } else {
-    logger.error(`Request failed for robots.txt fetch`, {
-      method: "fetchRobotsTxt",
-      robotsTxtUrl,
-      error: response.success
-        ? response.document.metadata.statusCode
-        : response.error,
-    });
+    return {
+      content: response.document.rawHtml ?? "",
+      url: response.document.metadata.url || robotsTxtUrl,
+    };
+  }
+
+  if (response.success && response.document.metadata.statusCode === 404) {
+    // A missing robots.txt is expected; return empty content without logging.
     return { content: "", url: robotsTxtUrl };
   }
 
-  // return URL in case we've been redirected
-  return {
-    content: content,
-    url: response.document.metadata.url || robotsTxtUrl,
-  };
+  const fetchError: unknown = response.success
+    ? response.document.metadata.statusCode
+    : response.error;
+  logger.error(`Request failed for robots.txt fetch`, {
+    method: "fetchRobotsTxt",
+    robotsTxtUrl,
+    error: fetchError,
+  });
+  return { content: "", url: robotsTxtUrl };
 }
 
 export function createRobotsChecker(
@@ -117,9 +158,11 @@ export function createRobotsChecker(
 export function isUrlAllowedByRobots(
   url: string,
   robots: Robot | null,
-  userAgents: string[] = ["FireCrawlAgent", "FirecrawlAgent"],
+  userAgents: Array<string> = ["FireCrawlAgent", "FirecrawlAgent"],
 ): boolean {
-  if (!robots) return true;
+  if (!robots) {
+    return true;
+  }
 
   for (const userAgent of userAgents) {
     let isAllowed = robots.isAllowed(url, userAgent);
@@ -129,17 +172,13 @@ export function isUrlAllowedByRobots(
       isAllowed = true;
     }
 
-    if (isAllowed == null) {
-      isAllowed = true;
-    }
-
     // Also check with trailing slash if URL doesn't have one
     // This catches cases like "Disallow: /path/" when user requests "/path"
     if (isAllowed && !url.endsWith("/")) {
       const urlWithSlash = url + "/";
       let isAllowedWithSlash = robots.isAllowed(urlWithSlash, userAgent);
 
-      if (isAllowedWithSlash == null) {
+      if (isAllowedWithSlash === null || isAllowedWithSlash === undefined) {
         isAllowedWithSlash = true;
       }
 

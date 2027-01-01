@@ -1,16 +1,14 @@
-import type { Document as V1Document, Action } from "../controllers/v1/types";
+import type { Action, Document as V2Document } from "../controllers/v2/types";
+import type { JsonObject, JsonValue, StrictJsonValue } from "./json-types";
 
-export interface Progress {
-  current: number;
-  total: number;
-  status: string;
-  metadata?: {
-    sourceURL?: string;
-    [key: string]: any;
-  };
-  currentDocumentUrl?: string;
-  currentDocument?: Document;
-}
+export type SkillCard = {
+  id: string;
+  name: string;
+  description: string;
+  source: "official" | "provider";
+  provider?: string;
+  similarity?: number;
+};
 
 export type PageOptions = {
   includeMarkdown?: boolean;
@@ -26,13 +24,13 @@ export type PageOptions = {
   headers?: Record<string, string>;
   replaceAllPathsWithAbsolutePaths?: boolean;
   parsePDF?: boolean;
-  removeTags?: string | string[];
-  onlyIncludeTags?: string | string[];
+  removeTags?: string | Array<string>;
+  onlyIncludeTags?: string | Array<string>;
   includeLinks?: boolean;
   useFastMode?: boolean; // beta
   disableJsDom?: boolean; // beta
   atsv?: boolean; // anti-bot solver, beta
-  actions?: Action[]; // beta
+  actions?: Array<Action>; // beta
   geolocation?: {
     country?: string;
   };
@@ -48,7 +46,7 @@ export type ExtractorOptions = {
     | "llm-extraction-from-markdown"
     | "llm-extraction-from-raw-html";
   extractionPrompt?: string;
-  extractionSchema?: Record<string, any>;
+  extractionSchema?: JsonObject;
   userPrompt?: string;
 };
 
@@ -61,38 +59,6 @@ export type SearchOptions = {
   location?: string;
 };
 
-export type CrawlerOptions = {
-  returnOnlyUrls?: boolean;
-  includes?: string | string[];
-  excludes?: string | string[];
-  maxCrawledLinks?: number;
-  maxDepth?: number;
-  limit?: number;
-  generateImgAltText?: boolean;
-  replaceAllPathsWithAbsolutePaths?: boolean;
-  ignoreSitemap?: boolean;
-  mode?: "default" | "fast"; // have a mode of some sort
-  allowBackwardCrawling?: boolean;
-  allowExternalContentLinks?: boolean;
-};
-
-export type WebScraperOptions = {
-  jobId: string;
-  urls: string[];
-  mode: "single_urls" | "sitemap" | "crawl";
-  crawlerOptions?: CrawlerOptions;
-  pageOptions?: PageOptions;
-  extractorOptions?: ExtractorOptions;
-  concurrentRequests?: number;
-  bullJobId?: string;
-  priority?: number;
-  teamId?: string;
-};
-
-export interface DocumentUrl {
-  url: string;
-}
-
 export class Document {
   id?: string;
   url?: string; // Used only in /search for now
@@ -100,24 +66,29 @@ export class Document {
   markdown?: string;
   html?: string;
   rawHtml?: string;
-  llm_extraction?: Record<string, any>;
+  llm_extraction?: StrictJsonValue;
   createdAt?: Date;
   updatedAt?: Date;
   type?: string;
   metadata: {
     sourceURL?: string;
-    [key: string]: any;
+    [key: string]: JsonValue | undefined;
   };
-  childrenLinks?: string[];
+  childrenLinks?: Array<string>;
   provider?: string;
   warning?: string;
   actions?: {
-    screenshots?: string[];
-    scrapes?: ScrapeActionContent[];
+    screenshots?: Array<string>;
+    scrapes?: Array<ScrapeActionContent>;
+    javascriptReturns?: Array<{
+      type: string;
+      value: unknown;
+    }>;
+    pdfs?: Array<string>;
   };
 
   index?: number;
-  linksOnPage?: string[]; // Add this new field as a separate property
+  linksOnPage?: Array<string>; // Add this new field as a separate property
 
   constructor(data: Partial<Document>) {
     if (!data.content) {
@@ -151,16 +122,18 @@ export class SearchResult {
   }
 }
 
-export interface ImageSearchResult {
+interface ImageSearchResult {
   title?: string;
   imageUrl?: string;
   imageWidth?: number;
   imageHeight?: number;
   url?: string;
   position?: number;
+  answer?: string;
+  highlights?: string;
 }
 
-export interface NewsSearchResult {
+interface NewsSearchResult {
   title?: string;
   url?: string;
   snippet?: string;
@@ -172,9 +145,11 @@ export interface NewsSearchResult {
   markdown?: string;
   html?: string;
   rawHtml?: string;
-  links?: string[];
+  links?: Array<string>;
   screenshot?: string;
-  metadata?: Record<string, any>;
+  metadata?: V2Document["metadata"];
+  answer?: string;
+  highlights?: string;
 }
 
 export interface WebSearchResult {
@@ -187,38 +162,124 @@ export interface WebSearchResult {
   markdown?: string;
   html?: string;
   rawHtml?: string;
-  links?: string[];
+  links?: Array<string>;
   screenshot?: string;
-  metadata?: Record<string, any>;
+  metadata?: V2Document["metadata"];
+  answer?: string;
+  highlights?: string;
+}
+
+export interface PaperSearchResult {
+  paperId: string;
+  primaryId: string;
+  ids?: Record<string, Array<string>>;
+  title: string;
+  abstract: string;
+  authors?: Array<string>;
+  createdDate?: string;
+  updateDate?: string;
+  score: number;
+  signals?: JsonObject;
 }
 
 export type SearchResultType = "web" | "images" | "news";
 
 export interface SearchV2Response {
-  web?: WebSearchResult[];
-  images?: ImageSearchResult[];
-  news?: NewsSearchResult[];
+  tools?: Array<unknown>;
+  skills?: Array<SkillCard>;
+  papers?: Array<PaperSearchResult>;
+  web?: Array<WebSearchResult>;
+  images?: Array<ImageSearchResult>;
+  news?: Array<NewsSearchResult>;
+}
+
+/**
+ * Length of each `SearchV2Response` group as returned to the client. Every
+ * group is present and non-negative — a source that was not requested, or that
+ * returned nothing, counts 0. Persisted per search so position-based feedback
+ * can be bounded exactly per source rather than against a combined total.
+ * `tools` is present only when provider discovery ran. `skills` is present
+ * only when skill discovery ran. `papers` is present only when paper search ran.
+ */
+export type SearchResultCountsBySource = Record<SearchResultType, number> & {
+  tools?: number;
+  skills?: number;
+  papers?: number;
+};
+
+export function countSearchResultsBySource(
+  response: SearchV2Response,
+): SearchResultCountsBySource {
+  const counts: SearchResultCountsBySource = {
+    web: response.web?.length ?? 0,
+    images: response.images?.length ?? 0,
+    news: response.news?.length ?? 0,
+  };
+  if (response.tools) {
+    counts.tools = response.tools.length;
+  }
+  if (response.skills) {
+    counts.skills = response.skills.length;
+  }
+  if (response.papers) {
+    counts.papers = response.papers.length;
+  }
+  return counts;
+}
+
+/**
+ * Which vertical produced each result, keyed by group and then by the result's
+ * 1-indexed position in that group: `{"web":{"1":"developer","3":"github"}}`.
+ *
+ * Sparse on purpose. Results carry a `category` only when one applies — the
+ * developer index stamps `developer` on every hit it serves (see
+ * `search/developer.ts`), and `github` / `research` / `pdf` are derived per URL
+ * in `search/execute.ts` — so untagged results are simply absent, as are groups
+ * with no tagged results at all. An empty object therefore means "nothing was
+ * tagged", which is a different claim from a NULL column ("this row predates
+ * the column").
+ *
+ * This is the only place the serving vertical survives the response. `source`
+ * says which `data` group a result sits in, which is addressing; `category`
+ * says who answered, which is attribution. They are the same value today only
+ * because the developer category is schema-enforced as exclusive and lands in
+ * `data.web`; blend a vertical into ordinary web results and the two come
+ * apart. Persisted per search so position-based feedback can resolve the
+ * vertical behind a `(source, position)` pair it is handed later.
+ */
+export type SearchResultCategoriesBySource = Partial<
+  Record<SearchResultType, Record<string, string>>
+>;
+
+export function collectSearchResultCategories(
+  response: SearchV2Response,
+): SearchResultCategoriesBySource {
+  const collected: SearchResultCategoriesBySource = {};
+
+  for (const source of ["web", "images", "news"] as const) {
+    const results = response[source];
+    if (!results?.length) {
+      continue;
+    }
+
+    const categories: Record<string, string> = {};
+    for (let index = 0; index < results.length; index++) {
+      const result = results[index];
+      const category = "category" in result ? result.category : undefined;
+      if (typeof category === "string" && category.length > 0) {
+        categories[String(index + 1)] = category;
+      }
+    }
+
+    if (Object.keys(categories).length > 0) {
+      collected[source] = categories;
+    }
+  }
+
+  return collected;
 }
 
 export interface ScrapeActionContent {
   url: string;
   html: string;
-}
-
-export interface FireEngineResponse {
-  html: string;
-  screenshots?: string[];
-  pageStatusCode?: number;
-  pageError?: string;
-  scrapeActionContent?: ScrapeActionContent[];
-}
-
-export interface FireEngineOptions {
-  mobileProxy?: boolean;
-  method?: string;
-  engine?: string;
-  blockMedia?: boolean;
-  blockAds?: boolean;
-  disableJsDom?: boolean;
-  atsv?: boolean; // beta
 }

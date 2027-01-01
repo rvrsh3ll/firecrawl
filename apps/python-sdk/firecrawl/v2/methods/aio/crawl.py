@@ -12,16 +12,19 @@ from ...types import (
     ActiveCrawl,
     PaginationConfig,
 )
-from ...utils.error_handler import handle_response_error
+from ...utils.error_handler import FirecrawlError, handle_response_error
 from ...utils.validation import prepare_scrape_options
 from ...utils.http_client_async import AsyncHttpClient
 from ...utils.normalize import normalize_document_input
+from ..crawl import _job_id_from_next_url
 import time
 
 
 def _prepare_crawl_request(request: CrawlRequest) -> dict:
     if not request.url or not request.url.strip():
         raise ValueError("URL cannot be empty")
+    if request.limit is not None and request.limit <= 0:
+        raise ValueError("Limit must be positive")
     data = {"url": request.url}
     if request.prompt:
         data["prompt"] = request.prompt
@@ -43,13 +46,17 @@ def _prepare_crawl_request(request: CrawlRequest) -> dict:
         "include_paths": "includePaths",
         "exclude_paths": "excludePaths",
         "max_discovery_depth": "maxDiscoveryDepth",
-        "ignore_sitemap": "ignoreSitemap",
+        "sitemap": "sitemap",
         "ignore_query_parameters": "ignoreQueryParameters",
+        "deduplicate_similar_urls": "deduplicateSimilarURLs",
         "crawl_entire_domain": "crawlEntireDomain",
         "allow_external_links": "allowExternalLinks",
         "allow_subdomains": "allowSubdomains",
+        "ignore_robots_txt": "ignoreRobotsTxt",
+        "robots_user_agent": "robotsUserAgent",
         "delay": "delay",
         "max_concurrency": "maxConcurrency",
+        "regex_on_full_url": "regexOnFullURL",
         "zero_data_retention": "zeroDataRetention",
     }
     for snake, camel in field_mappings.items():
@@ -59,6 +66,31 @@ def _prepare_crawl_request(request: CrawlRequest) -> dict:
     if getattr(request, "integration", None) is not None:
         data["integration"] = str(getattr(request, "integration")).strip()
     return data
+
+
+def _parse_crawl_documents(data_list: Optional[List[Any]]) -> List[Document]:
+    documents: List[Document] = []
+    for doc_data in data_list or []:
+        if isinstance(doc_data, dict):
+            normalized = normalize_document_input(doc_data)
+            documents.append(Document(**normalized))
+    return documents
+
+
+def _parse_crawl_status_response(body: Dict[str, Any]) -> Dict[str, Any]:
+    if not body.get("success"):
+        raise FirecrawlError(body.get("error", "Unknown error occurred"))
+
+    return {
+        "status": body.get("status"),
+        "completed": body.get("completed", 0),
+        "total": body.get("total", 0),
+        "credits_used": body.get("creditsUsed", 0),
+        "expires_at": body.get("expiresAt"),
+        "next": body.get("next"),
+        "warning": body.get("warning"),
+        "data": _parse_crawl_documents(body.get("data", [])),
+    }
 
 
 async def start_crawl(client: AsyncHttpClient, request: CrawlRequest) -> CrawlResponse:
@@ -82,14 +114,21 @@ async def start_crawl(client: AsyncHttpClient, request: CrawlRequest) -> CrawlRe
         handle_response_error(response, "start crawl")
     body = response.json()
     if body.get("success"):
-        return CrawlResponse(id=body.get("id"), url=body.get("url"))
-    raise Exception(body.get("error", "Unknown error occurred"))
+        return CrawlResponse(
+            id=body.get("id"),
+            url=body.get("url"),
+            prompt_generated_options=body.get("promptGeneratedOptions"),
+            final_crawler_options=body.get("finalCrawlerOptions"),
+        )
+    raise FirecrawlError(body.get("error", "Unknown error occurred"))
 
 
 async def get_crawl_status(
-    client: AsyncHttpClient, 
+    client: AsyncHttpClient,
     job_id: str,
-    pagination_config: Optional[PaginationConfig] = None
+    pagination_config: Optional[PaginationConfig] = None,
+    *,
+    request_timeout: Optional[float] = None,
 ) -> CrawlJob:
     """
     Get the status of a crawl job.
@@ -98,6 +137,9 @@ async def get_crawl_status(
         client: Async HTTP client instance
         job_id: ID of the crawl job
         pagination_config: Optional configuration for pagination limits
+        request_timeout: Timeout (in seconds) for each individual HTTP request. When auto-pagination 
+            is enabled (default) and there are multiple pages of results, this timeout applies to 
+            each page request separately, not to the entire operation
         
     Returns:
         CrawlJob with job information
@@ -105,44 +147,87 @@ async def get_crawl_status(
     Raises:
         Exception: If the status check fails
     """
-    response = await client.get(f"/v2/crawl/{job_id}")
+    response = await client.get(f"/v2/crawl/{job_id}", timeout=request_timeout)
     if response.status_code >= 400:
         handle_response_error(response, "get crawl status")
     body = response.json()
-    if body.get("success"):
-        documents = []
-        for doc_data in body.get("data", []):
-            if isinstance(doc_data, dict):
-                normalized = normalize_document_input(doc_data)
-                documents.append(Document(**normalized))
-        
-        # Handle pagination if requested
-        auto_paginate = pagination_config.auto_paginate if pagination_config else True
-        if auto_paginate and body.get("next"):
-            documents = await _fetch_all_pages_async(
-                client, 
-                body.get("next"), 
-                documents, 
-                pagination_config
-            )
-        
-        return CrawlJob(
-            status=body.get("status"),
-            completed=body.get("completed", 0),
-            total=body.get("total", 0),
-            credits_used=body.get("creditsUsed", 0),
-            expires_at=body.get("expiresAt"),
-            next=body.get("next") if not auto_paginate else None,
-            data=documents,
+    payload = _parse_crawl_status_response(body)
+
+    documents = payload["data"]
+
+    # Handle pagination if requested
+    auto_paginate = pagination_config.auto_paginate if pagination_config else True
+    if auto_paginate and payload["next"] and (documents or payload["status"] == "completed") and not (
+        pagination_config
+        and pagination_config.max_results is not None
+        and len(documents) >= pagination_config.max_results
+    ):
+        documents = await _fetch_all_pages_async(
+            client,
+            payload["next"],
+            documents,
+            pagination_config,
+            request_timeout=request_timeout,
         )
-    raise Exception(body.get("error", "Unknown error occurred"))
+
+    return CrawlJob(
+        id=job_id,
+        status=payload["status"],
+        completed=payload["completed"],
+        total=payload["total"],
+        credits_used=payload["credits_used"],
+        expires_at=payload["expires_at"],
+        next=payload["next"] if not auto_paginate else None,
+        warning=payload["warning"],
+        data=documents,
+    )
+
+
+async def get_crawl_status_page(
+    client: AsyncHttpClient,
+    next_url: str,
+    *,
+    request_timeout: Optional[float] = None,
+) -> CrawlJob:
+    """
+    Fetch a single page of crawl results using the provided next URL.
+
+    Args:
+        client: Async HTTP client instance
+        next_url: Opaque next URL from a prior crawl status response
+        request_timeout: Timeout (in seconds) for the HTTP request
+
+    Returns:
+        CrawlJob with the page data and next URL (if any)
+
+    Raises:
+        Exception: If the request fails or returns an error response
+    """
+    response = await client.get(next_url, timeout=request_timeout)
+    if response.status_code >= 400:
+        handle_response_error(response, "get crawl status page")
+    body = response.json()
+    payload = _parse_crawl_status_response(body)
+    return CrawlJob(
+        id=_job_id_from_next_url(next_url),
+        status=payload["status"],
+        completed=payload["completed"],
+        total=payload["total"],
+        credits_used=payload["credits_used"],
+        expires_at=payload["expires_at"],
+        next=payload["next"],
+        warning=payload["warning"],
+        data=payload["data"],
+    )
 
 
 async def _fetch_all_pages_async(
     client: AsyncHttpClient,
     next_url: str,
     initial_documents: List[Document],
-    pagination_config: Optional[PaginationConfig] = None
+    pagination_config: Optional[PaginationConfig] = None,
+    *,
+    request_timeout: Optional[float] = None,
 ) -> List[Document]:
     """
     Fetch all pages of crawl results asynchronously.
@@ -152,6 +237,7 @@ async def _fetch_all_pages_async(
         next_url: URL for the next page
         initial_documents: Documents from the first page
         pagination_config: Optional configuration for pagination limits
+        request_timeout: Optional timeout (in seconds) for the underlying HTTP request
         
     Returns:
         List of all documents from all pages
@@ -176,7 +262,7 @@ async def _fetch_all_pages_async(
             break
         
         # Fetch next page
-        response = await client.get(current_url)
+        response = await client.get(current_url, timeout=request_timeout)
         
         if response.status_code >= 400:
             # Log error but continue with what we have
@@ -186,25 +272,30 @@ async def _fetch_all_pages_async(
             break
         
         page_data = response.json()
-        
-        if not page_data.get("success"):
+        # An API-reported page error keeps the partial results, like an HTTP failure; a page that
+        # fails validation raises rather than silently truncating the results.
+        try:
+            page_payload = _parse_crawl_status_response(page_data)
+        except FirecrawlError as error:
+            import logging
+            logging.getLogger("firecrawl").warning("Failed to fetch next page", extra={"error": str(error)})
             break
         
         # Add documents from this page
-        for doc_data in page_data.get("data", []):
-            if isinstance(doc_data, dict):
-                # Check max_results limit
-                if (max_results is not None) and (len(documents) >= max_results):
-                    break
-                normalized = normalize_document_input(doc_data)
-                documents.append(Document(**normalized))
+        for document in page_payload["data"]:
+            # Check max_results limit
+            if (max_results is not None) and (len(documents) >= max_results):
+                break
+            documents.append(document)
         
         # Check if we hit max_results limit
         if (max_results is not None) and (len(documents) >= max_results):
             break
         
-        # Get next URL
-        current_url = page_data.get("next")
+        # A running job repeats its cursor on an empty page until new documents finish.
+        if not page_payload["data"] and page_payload["next"] == current_url:
+            break
+        current_url = page_payload["next"]
         page_count += 1
     
     return documents
@@ -219,12 +310,17 @@ async def cancel_crawl(client: AsyncHttpClient, job_id: str) -> bool:
         job_id: ID of the crawl job
         
     Returns:
-        True if cancellation was successful
+        True if the crawl was cancelled. False if the crawl was not
+        cancelled, for example because it already completed (HTTP 409).
         
     Raises:
-        Exception: If the cancellation operation fails
+        FirecrawlError: If the API returns any other error status
+        httpx.HTTPError: If the request fails before a response arrives
     """
     response = await client.delete(f"/v2/crawl/{job_id}")
+    if response.status_code == 409:
+        # The crawl already completed, so there is nothing to cancel.
+        return False
     if response.status_code >= 400:
         handle_response_error(response, "cancel crawl")
     body = response.json()
@@ -256,18 +352,21 @@ async def crawl_params_preview(client: AsyncHttpClient, request: CrawlParamsRequ
         handle_response_error(response, "crawl params preview")
     body = response.json()
     if not body.get("success"):
-        raise Exception(body.get("error", "Unknown error occurred"))
+        raise FirecrawlError(body.get("error", "Unknown error occurred"))
     params_data = body.get("data", {})
     converted: Dict[str, Any] = {}
     mapping = {
         "includePaths": "include_paths",
         "excludePaths": "exclude_paths",
         "maxDiscoveryDepth": "max_discovery_depth",
-        "ignoreSitemap": "ignore_sitemap",
+        "sitemap": "sitemap",
         "ignoreQueryParameters": "ignore_query_parameters",
+        "deduplicateSimilarURLs": "deduplicate_similar_urls",
         "crawlEntireDomain": "crawl_entire_domain",
         "allowExternalLinks": "allow_external_links",
         "allowSubdomains": "allow_subdomains",
+        "ignoreRobotsTxt": "ignore_robots_txt",
+        "robotsUserAgent": "robots_user_agent",
         "maxConcurrency": "max_concurrency",
         "scrapeOptions": "scrape_options",
         "zeroDataRetention": "zero_data_retention",
@@ -327,7 +426,7 @@ async def get_active_crawls(client: AsyncHttpClient) -> ActiveCrawlsResponse:
         handle_response_error(response, "get active crawls")
     body = response.json()
     if not body.get("success"):
-        raise Exception(body.get("error", "Unknown error occurred"))
+        raise FirecrawlError(body.get("error", "Unknown error occurred"))
     crawls_in = body.get("crawls", [])
     normalized = []
     for c in crawls_in:
@@ -339,4 +438,3 @@ async def get_active_crawls(client: AsyncHttpClient) -> ActiveCrawlsResponse:
                 "options": c.get("options"),
             })
     return ActiveCrawlsResponse(success=True, crawls=[ActiveCrawl(**nc) for nc in normalized])
-

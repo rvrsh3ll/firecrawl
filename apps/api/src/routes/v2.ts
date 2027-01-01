@@ -1,86 +1,244 @@
 import express from "express";
+import multer from "multer";
+import { ZodError, z } from "zod";
 import { RateLimiterMode } from "../types";
 import expressWs from "express-ws";
 import { searchController } from "../controllers/v2/search";
 import { scrapeController } from "../controllers/v2/scrape";
+import {
+  parseController,
+  parseMultipartPayloadMiddleware,
+} from "../controllers/v2/parse";
+import {
+  parseLocalUploadController,
+  parseLocalUploadStorageGuard,
+  parseUploadRefPayloadMiddleware,
+  parseUploadUrlController,
+} from "../controllers/v2/parse-upload";
+import { parseFormatsController } from "../controllers/v2/parse-formats";
 import { batchScrapeController } from "../controllers/v2/batch-scrape";
 import { crawlController } from "../controllers/v2/crawl";
 import { crawlParamsPreviewController } from "../controllers/v2/crawl-params-preview";
+import { crawlParamsPreviewDeprecationMiddleware } from "../lib/crawl-params-preview-deprecation";
 import { crawlStatusController } from "../controllers/v2/crawl-status";
 import { mapController } from "../controllers/v2/map";
 import { crawlErrorsController } from "../controllers/v2/crawl-errors";
 import { ongoingCrawlsController } from "../controllers/v2/crawl-ongoing";
 import { scrapeStatusController } from "../controllers/v2/scrape-status";
-import { creditUsageController } from "../controllers/v2/credit-usage";
-import { tokenUsageController } from "../controllers/v2/token-usage";
 import { crawlCancelController } from "../controllers/v2/crawl-cancel";
 import { concurrencyCheckController } from "../controllers/v2/concurrency-check";
 import { crawlStatusWSController } from "../controllers/v2/crawl-status-ws";
-import { extractController } from "../controllers/v2/extract";
-import { extractStatusController } from "../controllers/v2/extract-status";
 import {
-  authMiddleware,
+  authMiddleware as sharedAuthMiddleware,
   checkCreditsMiddleware,
-  blocklistMiddleware,
-  countryCheck,
+  restrictedOptionsCountryCheck,
   idempotencyMiddleware,
+  requestTimingMiddleware,
   wrap,
+  isValidJobId,
+  validateJobIdParam,
 } from "./shared";
 import { queueStatusController } from "../controllers/v2/queue-status";
-import { creditUsageHistoricalController } from "../controllers/v2/credit-usage-historical";
-import { tokenUsageHistoricalController } from "../controllers/v2/token-usage-historical";
+import type { RequestWithAuth } from "../controllers/v2/types";
+import { openRequest, resolveRequestContext, service } from "../service";
 
-expressWs(express());
+const rawBodyRecordSchema = z.record(z.string(), z.unknown());
+
+// Every v2 route opts in to hosted MCP rate-limit minimums; /v1 routes do not.
+const authMiddleware: typeof sharedAuthMiddleware = (mode, options = {}) =>
+  sharedAuthMiddleware(mode, { ...options, hostedMcpRateLimit: true });
 
 export const v2Router = express.Router();
+expressWs(express()).applyTo(v2Router);
+
+const parseUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 50 * 1024 * 1024, // 50 MB
+  },
+});
+
+const parseUploadMiddleware: express.RequestHandler = (req, res, next) => {
+  const upload = parseUpload.single("file");
+
+  upload(req, res, (err: unknown) => {
+    if (!err) {
+      return next();
+    }
+
+    if (err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE") {
+      return res.status(400).json({
+        success: false,
+        code: "BAD_REQUEST",
+        error: "Uploaded file exceeds maximum size of 50MB.",
+      });
+    }
+
+    return res.status(400).json({
+      success: false,
+      code: "BAD_REQUEST",
+      error:
+        (err instanceof Error && err.message) ||
+        "Invalid multipart form-data request.",
+    });
+  });
+};
+
+const parsePayloadMiddleware = (
+  req: RequestWithAuth<express.Request["params"], unknown, unknown>,
+  res: express.Response,
+  next: express.NextFunction,
+) => {
+  const contentType = req.headers["content-type"] || "";
+  if (
+    typeof contentType === "string" &&
+    contentType.includes("multipart/form-data")
+  ) {
+    return parseUploadMiddleware(req, res, (err?: unknown) => {
+      if (err) {
+        return next(err);
+      }
+      return parseMultipartPayloadMiddleware(req, res, next);
+    });
+  }
+
+  const parsedUploadRefBody = rawBodyRecordSchema.safeParse(req.body);
+  if (parsedUploadRefBody.success && "uploadRef" in parsedUploadRefBody.data) {
+    parseUploadRefPayloadMiddleware(req, res, next).catch((error: unknown) =>
+      next(error),
+    );
+    return;
+  }
+
+  return res.status(400).json({
+    success: false,
+    code: "BAD_REQUEST",
+    error:
+      "Missing file upload. Send multipart/form-data with a 'file' field, or JSON with an 'uploadRef'.",
+  });
+};
+// Add timing middleware to all v2 routes
+v2Router.use(requestTimingMiddleware("v2"));
 
 v2Router.post(
   "/search",
-  authMiddleware(RateLimiterMode.Search),
-  countryCheck,
-  checkCreditsMiddleware(),
-  blocklistMiddleware,
+  authMiddleware(RateLimiterMode.Search, {
+    allowKeyless: true,
+    allowAgentManagedKey: true,
+  }),
+  restrictedOptionsCountryCheck,
+  openRequest("search", {
+    authorizeState: { mcpCredits: true },
+    parse: rawBody => {
+      const parsed = rawBodyRecordSchema.safeParse(rawBody);
+      if (parsed.success) {
+        const {
+          objective: _objective,
+          clientModel: _clientModel,
+          ...rest
+        } = parsed.data;
+        return service.schemas.search.parse(rest);
+      }
+      return service.schemas.search.parse(rawBody);
+    },
+    onParseError: (error, _req, res) => {
+      if (error instanceof ZodError) {
+        res.status(400).json({
+          success: false,
+          error: "Invalid request body",
+          details: error.issues,
+        });
+        return true;
+      }
+    },
+  }),
   wrap(searchController),
+);
+
+v2Router.get(
+  "/parse/formats",
+  authMiddleware(RateLimiterMode.Account),
+  wrap(parseFormatsController),
+);
+
+v2Router.post(
+  "/parse/upload-url",
+  authMiddleware(RateLimiterMode.Scrape, { allowKeyless: true }),
+  restrictedOptionsCountryCheck,
+  resolveRequestContext("parse-upload-url"),
+  wrap(parseUploadUrlController),
+);
+
+v2Router.put(
+  "/parse/upload/:uploadId",
+  parseLocalUploadStorageGuard,
+  express.raw({ type: "*/*", limit: "50mb" }),
+  wrap(parseLocalUploadController),
+);
+
+v2Router.post(
+  "/parse",
+  authMiddleware(RateLimiterMode.Scrape, { allowKeyless: true }),
+  restrictedOptionsCountryCheck,
+  parsePayloadMiddleware,
+  openRequest("parse", {
+    units: 1,
+    authorizeState: { mcpCredits: true },
+    blocklist: "none",
+  }),
+  wrap(parseController),
 );
 
 v2Router.post(
   "/scrape",
-  authMiddleware(RateLimiterMode.Scrape),
-  countryCheck,
-  checkCreditsMiddleware(1),
-  blocklistMiddleware,
+  authMiddleware(RateLimiterMode.Scrape, {
+    allowKeyless: true,
+    allowAgentManagedKey: true,
+  }),
+  restrictedOptionsCountryCheck,
+  openRequest("scrape", {
+    units: 1,
+    authorizeState: { mcpCredits: true },
+  }),
   wrap(scrapeController),
 );
 
 v2Router.get(
   "/scrape/:jobId",
   authMiddleware(RateLimiterMode.CrawlStatus),
+  resolveRequestContext("scrape-status"),
+  validateJobIdParam,
   wrap(scrapeStatusController),
 );
 
 v2Router.post(
   "/batch/scrape",
-  authMiddleware(RateLimiterMode.Scrape),
-  countryCheck,
-  checkCreditsMiddleware(),
-  blocklistMiddleware,
+  authMiddleware(RateLimiterMode.Scrape, { allowAgentManagedKey: true }),
+  restrictedOptionsCountryCheck,
+  openRequest("batchScrape", {
+    authorizeState: { mcpCredits: true },
+    blocklist: "none",
+  }),
   wrap(batchScrapeController),
 );
 
 v2Router.post(
   "/map",
   authMiddleware(RateLimiterMode.Map),
-  checkCreditsMiddleware(1),
-  blocklistMiddleware,
+  openRequest("map", {
+    units: 1,
+    authorizeState: { mcpCredits: true },
+  }),
   wrap(mapController),
 );
 
 v2Router.post(
   "/crawl",
   authMiddleware(RateLimiterMode.Crawl),
-  countryCheck,
-  checkCreditsMiddleware(),
-  blocklistMiddleware,
+  restrictedOptionsCountryCheck,
+  openRequest("crawl", {
+    authorizeState: { mcpCredits: true },
+  }),
   idempotencyMiddleware,
   wrap(crawlController),
 );
@@ -88,6 +246,8 @@ v2Router.post(
 v2Router.post(
   "/crawl/params-preview",
   authMiddleware(RateLimiterMode.Crawl),
+  crawlParamsPreviewDeprecationMiddleware,
+  resolveRequestContext("crawl-params-preview"),
   checkCreditsMiddleware(),
   wrap(crawlParamsPreviewController),
 );
@@ -107,72 +267,65 @@ v2Router.get(
 v2Router.get(
   "/crawl/:jobId",
   authMiddleware(RateLimiterMode.CrawlStatus),
+  validateJobIdParam,
   wrap(crawlStatusController),
 );
 
 v2Router.delete(
   "/crawl/:jobId",
   authMiddleware(RateLimiterMode.CrawlStatus),
+  validateJobIdParam,
   wrap(crawlCancelController),
 );
 
-v2Router.ws("/crawl/:jobId", crawlStatusWSController);
+const validateWsJobId: expressWs.WebsocketRequestHandler = (ws, req, next) => {
+  const jobId = Array.isArray(req.params.jobId) ? undefined : req.params.jobId;
+
+  if (!isValidJobId(jobId)) {
+    ws.close(1008, "Invalid job ID");
+    return;
+  }
+  next();
+};
+
+v2Router.ws(
+  "/crawl/:jobId",
+  validateWsJobId,
+  (ws, req: Parameters<typeof crawlStatusWSController>[1], next) => {
+    crawlStatusWSController(ws, req).catch((error: unknown) => next(error));
+  },
+);
 
 v2Router.get(
   "/batch/scrape/:jobId",
-  authMiddleware(RateLimiterMode.CrawlStatus),
-  wrap((req: any, res: any) => crawlStatusController(req, res, true)),
+  authMiddleware(RateLimiterMode.CrawlStatus, { allowAgentManagedKey: true }),
+  validateJobIdParam,
+  wrap(
+    (
+      req: Parameters<typeof crawlStatusController>[0],
+      res: Parameters<typeof crawlStatusController>[1],
+    ) => crawlStatusController(req, res, true),
+  ),
 );
 
 v2Router.delete(
   "/batch/scrape/:jobId",
-  authMiddleware(RateLimiterMode.CrawlStatus),
+  authMiddleware(RateLimiterMode.CrawlStatus, { allowAgentManagedKey: true }),
+  validateJobIdParam,
   wrap(crawlCancelController),
+);
+
+v2Router.get(
+  "/batch/scrape/:jobId/errors",
+  authMiddleware(RateLimiterMode.CrawlStatus),
+  wrap(crawlErrorsController),
 );
 
 v2Router.get(
   "/crawl/:jobId/errors",
   authMiddleware(RateLimiterMode.CrawlStatus),
+  validateJobIdParam,
   wrap(crawlErrorsController),
-);
-
-v2Router.post(
-  "/extract",
-  authMiddleware(RateLimiterMode.Extract),
-  countryCheck,
-  checkCreditsMiddleware(1),
-  blocklistMiddleware,
-  wrap(extractController),
-);
-
-v2Router.get(
-  "/extract/:jobId",
-  authMiddleware(RateLimiterMode.ExtractStatus),
-  wrap(extractStatusController),
-);
-
-v2Router.get(
-  "/team/credit-usage",
-  authMiddleware(RateLimiterMode.CrawlStatus),
-  wrap(creditUsageController),
-);
-
-v2Router.get(
-  "/team/credit-usage/historical",
-  authMiddleware(RateLimiterMode.CrawlStatus),
-  wrap(creditUsageHistoricalController),
-);
-
-v2Router.get(
-  "/team/token-usage",
-  authMiddleware(RateLimiterMode.ExtractStatus),
-  wrap(tokenUsageController),
-);
-
-v2Router.get(
-  "/team/token-usage/historical",
-  authMiddleware(RateLimiterMode.ExtractStatus),
-  wrap(tokenUsageHistoricalController),
 );
 
 v2Router.get(
@@ -183,6 +336,6 @@ v2Router.get(
 
 v2Router.get(
   "/team/queue-status",
-  authMiddleware(RateLimiterMode.CrawlStatus),
+  authMiddleware(RateLimiterMode.Account),
   wrap(queueStatusController),
 );
